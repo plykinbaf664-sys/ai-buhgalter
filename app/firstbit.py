@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+from collections import Counter
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Annotated, Generic, Literal, TypeVar
@@ -12,7 +13,7 @@ from uuid import UUID
 from xml.etree import ElementTree as ET
 
 import httpx
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 
 from app.domain import invoice_line_amounts
 from app.domain import (BackendFailure, BillingBasis, ClientCandidate, ClientCandidates, ClientChoiceRequired, ExternalModel,
@@ -486,10 +487,29 @@ class FirstBit:
         if currency.Code not in codes:
             raise UserProblem("Валюта договора не поддерживается.")
         rows = await self._service_names()
-        return InvoiceCatalog(currency=codes[currency.Code], services=tuple(
+        services = tuple(
             ResolvedService(service_id=str(row.Ref_Key), display_name=row.Description, code=row.Code or None)
             for row in sorted(rows, key=lambda row: (row.Description.casefold(), str(row.Ref_Key)))
-            if not (row.DeletionMark or row.IsFolder or row.Inactive) and row.ItemType == "Service"))
+            if not (row.DeletionMark or row.IsFolder or row.Inactive) and row.ItemType == "Service")
+        # Popularity is a convenience only. It never supplies invoice financials
+        # or excludes catalogue services that have never been invoiced.
+        frequent = ()
+        try:
+            history = await self._rows('Document_InventoryExpense', top=30, order='Date desc,Ref_Key desc',
+                filter=f"Company_Key eq guid'{company.Ref_Key}' and Contract_Key eq guid'{contract.Ref_Key}' "
+                       "and Posted eq true and DeletionMark eq false")
+            allowed = {item.service_id for item in services}
+            counts = Counter()
+            for source in history:
+                if (source.Company_Key != company.Ref_Key or source.Contract_Key != contract.Ref_Key
+                        or not source.Posted or source.DeletionMark):
+                    raise BackendFailure('firstbit_history_scope')
+                counts.update(key for key in dict.fromkeys(str(line.Item_Key) for line in source.Inventory)
+                              if key in allowed)
+            frequent = tuple(key for key, _ in counts.most_common(8))
+        except (BackendFailure, UserProblem, ValidationError):
+            pass  # Optional history cannot block a catalogue-only invoice.
+        return InvoiceCatalog(currency=codes[currency.Code], services=services, frequent_ids=frequent)
 
     async def _contract(self, company):
         if company.ContractByDefault_Key != ZERO:

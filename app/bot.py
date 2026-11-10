@@ -26,7 +26,7 @@ from app.numbers import explicit_decimal, explicit_tax_rate
 from app.language import explicit_line_target, normalize_request_text, company_search_phrase, service_refinement_phrase
 from app.presentation import message_chunks, preview_text
 from app.parser import HELP
-from app.invoice_builder import InvoiceBuilder, InvoiceCatalog
+from app.invoice_builder import InvoiceBuilder, InvoiceCatalog, visible_services
 from app.domain import PreviewLineOverride
 
 
@@ -1128,31 +1128,45 @@ class Bot:
         builder = self.builders[uid]
         builder.token = secrets.token_hex(16)
         builder.expires_at = time.monotonic() + 3600
+        indexes = visible_services(builder)
         start = builder.page * 8
-        buttons = [[InlineButton(text=f"{i + 1}. {item.display_name}"[:64],
+        buttons = [[InlineButton(text=builder.catalog.services[i].display_name[:64],
             callback_data=f"build:{builder.token}:item{i}")]
-            for i, item in enumerate(builder.catalog.services[start:start + 8], start)]
+            for i in indexes[start:start + 8]]
         navigation = []
         if builder.page:
             navigation.append(InlineButton(text="← Назад", callback_data=f"build:{builder.token}:page{builder.page - 1}"))
-        if start + 8 < len(builder.catalog.services):
+        if start + 8 < len(indexes):
             navigation.append(InlineButton(text="Далее →", callback_data=f"build:{builder.token}:page{builder.page + 1}"))
         if navigation:
             buttons.append(navigation)
+        buttons.append([InlineButton(text="Поиск услуги", callback_data=f"build:{builder.token}:search"),
+                        InlineButton(text="Все услуги", callback_data=f"build:{builder.token}:all")])
+        if builder.view != 'home':
+            buttons.append([InlineButton(text="К частым услугам" if builder.catalog.frequent_ids else "К началу",
+                                         callback_data=f"build:{builder.token}:home")])
         if builder.rows:
             buttons.append([InlineButton(text="Подтвердить состав → Preview", callback_data=f"build:{builder.token}:done")])
         buttons.append([InlineButton(text="Отмена", callback_data=f"build:{builder.token}:cancel")])
         summary = "\n".join(f"{i}. {row.query[:100]} — {row.quantity} × {edit.price} {builder.catalog.currency}"
             for i, (row, edit) in enumerate(zip(builder.rows, builder.edits), 1))
+        heading = (f"Поиск «{builder.query}»: найдено {len(indexes)}." if builder.query else "Поиск услуги."
+                   ) if builder.view == 'search' else (
+                   "Все услуги." if builder.view == 'all' else
+                   "Часто используемые этой компанией услуги." if builder.catalog.frequent_ids else "Выберите услугу.")
+        if builder.view == 'search' and builder.query and not indexes:
+            heading += " Ничего не найдено. Попробуйте другое слово или откройте все услуги."
+        if len(indexes) > 8:
+            heading += f" Страница {builder.page + 1}/{(len(indexes) + 7) // 8}."
         return ConfirmationPrompt(text=(f"Счёт: {builder.command.client}, {builder.command.invoice_date or builder.command.period}.\n"
-            f"Выберите услугу или добавьте следующую. Страница {builder.page + 1}/{(len(builder.catalog.services) + 7) // 8}.\n"
+            + heading + "\nНапишите часть названия услуги, например cert, AML или сертификат, либо нажмите кнопку услуги.\n"
             + ("\nВыбрано:\n" + summary + "\n" if summary else "")
-            + "\nЦену и количество задаёте вы. НДС проверю по данным 1С и покажу в preview."),
+            + "\nЦену и количество задаёте вы. НДС по умолчанию — 5%."),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
     async def builder_callback(self, callback, request_id):
         uid = callback.sender.id
-        match = re.fullmatch(r"build:([a-f0-9]{32}):(item\d+|page\d+|done|cancel)", callback.data)
+        match = re.fullmatch(r"build:([a-f0-9]{32}):(item\d+|page\d+|done|cancel|search|all|home)", callback.data)
         builder = self.builders.get(uid)
         if (not match or builder is None or builder.expires_at < time.monotonic()
                 or not hmac.compare_digest(match[1], builder.token)):
@@ -1164,15 +1178,22 @@ class Bot:
             return "Набор счёта отменён."
         if builder.selected is not None:
             raise UserProblem("Сначала укажите цену и количество выбранной услуги.")
+        if action in ('search', 'all', 'home'):
+            builder.view = action
+            builder.query = ''
+            builder.page = 0
+            return self.builder_menu(uid)
         if action.startswith("page"):
             page = int(action[4:])
-            if page * 8 >= len(builder.catalog.services):
+            if page * 8 >= len(visible_services(builder)):
                 raise UserProblem("Страница услуг недоступна.")
             builder.page = page
             return self.builder_menu(uid)
         if action.startswith("item"):
             index = int(action[4:])
-            if not 0 <= index < len(builder.catalog.services) or len(builder.rows) >= 20:
+            if index not in visible_services(builder)[builder.page * 8:builder.page * 8 + 8]:
+                raise UserProblem("Выберите услугу из последнего меню или воспользуйтесь поиском.")
+            if len(builder.rows) >= 20:
                 raise UserProblem("В счёте поддерживается до 20 услуг. Подтвердите текущий состав.")
             builder.selected = index
             return f"{builder.catalog.services[index].display_name}\nВведите цену за единицу без НДС в {builder.catalog.currency}, например 1500."
@@ -1198,6 +1219,12 @@ class Bot:
             self.builders.pop(uid)
             raise UserProblem("Время набора счёта истекло. Пришлите компанию и дату заново.")
         if builder.selected is None:
+            query = text.strip()
+            if not 2 <= len(query) <= 200:
+                raise UserProblem("Введите от 2 до 200 символов названия услуги.")
+            builder.view = 'search'
+            builder.query = query
+            builder.page = 0
             return self.builder_menu(uid)
         number = explicit_decimal(text, places=2 if builder.price is None else 3)
         try:
@@ -1214,6 +1241,9 @@ class Bot:
         builder.ids += (item.service_id,)
         builder.selected = None
         builder.price = None
+        builder.view = 'home'
+        builder.query = ''
+        builder.page = 0
         return self.builder_menu(uid)
 
     async def prepare_command(self, uid: int, command: InvoiceCommand, request_id: str,

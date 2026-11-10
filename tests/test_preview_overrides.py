@@ -224,6 +224,7 @@ def test_catalog_builder_collects_price_and_quantity_before_preview(flow):
     builder = bot.builders[123]
     assert 123 not in bot.pending
     payroll = next(i for i, item in enumerate(builder.catalog.services) if item.service_id == ref(15))
+    send(flow, 'payroll')
     old_token = builder.token
     press(flow, f"build:{builder.token}:item{payroll}")
     send(flow, "150")
@@ -264,10 +265,50 @@ def test_catalog_builder_pages_include_all_active_services(flow):
     press(flow, flow["sent"][-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
     builder = bot.builders[123]
     assert len(builder.catalog.services) == 14
+    press(flow, f"build:{builder.token}:all")
     press(flow, f"build:{builder.token}:page1")
     assert builder.page == 1
     callbacks = [button["callback_data"] for row in flow["sent"][-1]["reply_markup"]["inline_keyboard"] for button in row]
     assert any(value.endswith(":item13") for value in callbacks)
+
+
+def test_catalog_search_buttons_keep_identity_and_selected_rows(flow):
+    fixture = flow['fixture']
+    items = fixture.records['Catalog_Items']
+    items.extend({**items[0], 'Ref_Key': ref(100 + i), 'Description': f'Certificate Fee {i:02}'} for i in range(12))
+    bot = flow['client'].app.state.bot
+    bot.service.onec.write_capable = True
+    send(flow, 'Сформируй счёт для ООО Синтетика за сентябрь 2026')
+    press(flow, flow['sent'][-1]['reply_markup']['inline_keyboard'][0][0]['callback_data'])
+    builder = bot.builders[123]
+    assert builder.catalog.frequent_ids == (ref(5), ref(15))
+    before_ai = len(flow['calls'])
+    old_token = builder.token
+    send(flow, 'сертификат')
+    assert 'найдено 12' in flow['sent'][-1]['text']
+    assert builder.selected is None
+    press(flow, f'build:{old_token}:item0')
+    assert 'устарела' in flow['sent'][-1]['text']
+    press(flow, f'build:{builder.token}:page1')
+    assert builder.page == 1
+    callbacks = [b['callback_data'] for row in flow['sent'][-1]['reply_markup']['inline_keyboard'] for b in row]
+    target = next(c for c in callbacks if ':item' in c)
+    index = int(target.rsplit('item', 1)[1])
+    press(flow, f'build:{builder.token}:item0')
+    assert builder.selected is None  # A catalogue item outside the current results cannot be selected.
+    press(flow, target)
+    send(flow, '125')
+    send(flow, '2')
+    assert builder.ids == (builder.catalog.services[index].service_id,)
+    assert builder.view == 'home' and builder.page == 0 and builder.query == ''
+    send(flow, 'zzzzzzzz')
+    assert 'Ничего не найдено' in flow['sent'][-1]['text']
+    assert builder.rows[0].quantity == 2
+    press(flow, f'build:{builder.token}:search')
+    send(flow, 'certficate')
+    assert 'найдено 12' in flow['sent'][-1]['text']
+    assert len(flow['calls']) == before_ai  # No AI request receives catalogue data.
+    assert all(call.method == 'GET' for call in fixture.calls)
 
 
 def test_explicit_two_additions_preserve_literal_service_names():

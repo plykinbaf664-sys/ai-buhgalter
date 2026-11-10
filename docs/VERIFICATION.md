@@ -1,5 +1,25 @@
 # Verification guide
 
+## 2026-11-11 catalogue search and frequent services
+
+Staged Linux release `20261111-catalog-search`: full `python -m pytest -q --tb=no`
+returned 875 passed, four unchanged baseline failures (the two AI confirmation
+cases, application smoke, inclusive-price case). Focused local catalogue/application
+selection: 25 passed. Coverage includes Russian synonyms, partial names, typos,
+service codes, ranking, document-based frequency, unavailable history fallback,
+search pagination, stale/out-of-view callbacks, preserved selected rows and return
+to the home menu after quantity. Search tests assert no AI call receives catalogue
+content. Financial workflow regression tests remain in the full suite.
+
+Real production GET-only probe: catalogue 311 services, five frequent entries for
+the checked company; `cert`, `сертификат`, `certficate` all find the reported service.
+Seven GETs, all other HTTP methods rejected by the probe. No real financial writes,
+native PDF generation, user messages or actual human Telegram E2E were performed.
+Release is active; deep server check returned READY with public health, matching
+webhook, zero pending updates, unsigned webhook rejection and real metadata/AI
+checks passing (writes=false). Only the invoice service restarted; ENV and durable
+operation journal were preserved.
+
 ## 2026-11-11 catalogue prices independent of service history
 
 Linux candidate `20261110-catalog-prices`: `python -m pytest -q --tb=no`
