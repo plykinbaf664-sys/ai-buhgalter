@@ -26,6 +26,8 @@ from app.numbers import explicit_decimal, explicit_tax_rate
 from app.language import explicit_line_target, normalize_request_text, company_search_phrase, service_refinement_phrase
 from app.presentation import message_chunks, preview_text
 from app.parser import HELP
+from app.invoice_builder import InvoiceBuilder, InvoiceCatalog
+from app.domain import PreviewLineOverride
 
 
 class Receipt(BaseModel):
@@ -165,6 +167,7 @@ class Bot:
         self.client_choices: dict[int, PendingClientChoice] = {}
         self.service_choices: dict[int, PendingServiceChoice] = {}
         self.initial_quantities: dict[int, PendingInitialQuantity] = {}
+        self.builders: dict[int, InvoiceBuilder] = {}
         self.supplier_reviews: dict[int, Pending] = {}
         self.contexts: dict[int, DraftContext] = {}
         self.last_contexts: dict[int, DraftContext] = {}
@@ -733,6 +736,8 @@ class Bot:
         return pending.prepared
 
     async def prepare_callback(self, callback: CallbackQuery, request_id: str):
+        if callback.data.startswith("build:"):
+            return await self.builder_callback(callback, request_id)
         if callback.data.startswith("recovery:"):
             match = re.fullmatch(r"recovery:([a-f0-9]{16})", callback.data)
             if match is None:
@@ -861,6 +866,14 @@ class Bot:
             raise UserProblem("Пришлите текст или голосовое сообщение с командой создания счёта.")
         if len(text) <= 1000 and not any(ord(char) < 32 and not char.isspace() for char in text):
             text = normalize_request_text(text)
+        if uid in self.builders:
+            if text == "/cancel":
+                self.builders.pop(uid, None)
+                self.contexts.pop(uid, None)
+                return "Набор счёта отменён."
+            if uncertain_voice is not None:
+                raise uncertain_voice
+            return self.builder_value(uid, text)
         if previous_choice is not None and not is_voice and re.fullmatch(r"[1-9]|1[0-9]", text):
             # The numeric reply is scoped to this user's current expiring prompt.
             self.client_choices[uid] = previous_choice
@@ -870,7 +883,8 @@ class Bot:
             return await self.select_service(uid, previous_service, int(text) - 1, request_id)
         if not is_voice and text in ("/start", "/help"):
             return ("Подготовка счёта по данным 1С.\n"
-                    "Например: Сформируй счёт Ромашке на 1 октября за бухгалтерское обслуживание с НДС.\n"
+                    "Например: Сформируй счёт Ромашке на 1 октября.\n"
+                    "Выберите компанию, затем услуги кнопками. Для каждой услуги укажите цену и количество. Завершите набор кнопкой «Подтвердить состав → Preview».\n"
                     "Сначала покажем полный preview. До подтверждения документы не создаются.\n"
                     "Правки можно писать или наговаривать коротко: остальные поля сохраняются.\n"
                     "После preview: «Цена 1500», «НДС 5%», «Без НДС», «Назови услугу Бухгалтерское обслуживание». "
@@ -1110,8 +1124,120 @@ class Bot:
                 reply_markup=result.reply_markup)
         return result
 
+    def builder_menu(self, uid: int):
+        builder = self.builders[uid]
+        builder.token = secrets.token_hex(16)
+        builder.expires_at = time.monotonic() + 3600
+        start = builder.page * 8
+        buttons = [[InlineButton(text=f"{i + 1}. {item.display_name}"[:64],
+            callback_data=f"build:{builder.token}:item{i}")]
+            for i, item in enumerate(builder.catalog.services[start:start + 8], start)]
+        navigation = []
+        if builder.page:
+            navigation.append(InlineButton(text="← Назад", callback_data=f"build:{builder.token}:page{builder.page - 1}"))
+        if start + 8 < len(builder.catalog.services):
+            navigation.append(InlineButton(text="Далее →", callback_data=f"build:{builder.token}:page{builder.page + 1}"))
+        if navigation:
+            buttons.append(navigation)
+        if builder.rows:
+            buttons.append([InlineButton(text="Подтвердить состав → Preview", callback_data=f"build:{builder.token}:done")])
+        buttons.append([InlineButton(text="Отмена", callback_data=f"build:{builder.token}:cancel")])
+        summary = "\n".join(f"{i}. {row.query[:100]} — {row.quantity} × {edit.price} {builder.catalog.currency}"
+            for i, (row, edit) in enumerate(zip(builder.rows, builder.edits), 1))
+        return ConfirmationPrompt(text=(f"Счёт: {builder.command.client}, {builder.command.invoice_date or builder.command.period}.\n"
+            f"Выберите услугу или добавьте следующую. Страница {builder.page + 1}/{(len(builder.catalog.services) + 7) // 8}.\n"
+            + ("\nВыбрано:\n" + summary + "\n" if summary else "")
+            + "\nЦену и количество задаёте вы. НДС проверю по данным 1С и покажу в preview."),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+    async def builder_callback(self, callback, request_id):
+        uid = callback.sender.id
+        match = re.fullmatch(r"build:([a-f0-9]{32}):(item\d+|page\d+|done|cancel)", callback.data)
+        builder = self.builders.get(uid)
+        if (not match or builder is None or builder.expires_at < time.monotonic()
+                or not hmac.compare_digest(match[1], builder.token)):
+            raise UserProblem("Эта кнопка устарела. Используйте последнее меню услуг или начните новый запрос.")
+        action = match[2]
+        if action == "cancel":
+            self.builders.pop(uid)
+            self.contexts.pop(uid, None)
+            return "Набор счёта отменён."
+        if builder.selected is not None:
+            raise UserProblem("Сначала укажите цену и количество выбранной услуги.")
+        if action.startswith("page"):
+            page = int(action[4:])
+            if page * 8 >= len(builder.catalog.services):
+                raise UserProblem("Страница услуг недоступна.")
+            builder.page = page
+            return self.builder_menu(uid)
+        if action.startswith("item"):
+            index = int(action[4:])
+            if not 0 <= index < len(builder.catalog.services) or len(builder.rows) >= 20:
+                raise UserProblem("В счёте поддерживается до 20 услуг. Подтвердите текущий состав.")
+            builder.selected = index
+            return f"{builder.catalog.services[index].display_name}\nВведите цену за единицу без НДС в {builder.catalog.currency}, например 1500."
+        if not builder.rows:
+            raise UserProblem("Выберите хотя бы одну услугу.")
+        command = InvoiceCommand(**{**builder.command.model_dump(), "services": builder.rows,
+            "initial_overrides": builder.edits})
+        previous = self.contexts[uid]
+        self.contexts[uid] = DraftContext(draft=InvoiceDraft.from_command(command),
+            selected_client_id=previous.selected_client_id,
+            selected_service_ids={i: key for i, key in enumerate(builder.ids, 1)})
+        try:
+            result = await self.prepare_command(uid, command, request_id)
+        except Exception:
+            self.contexts[uid] = previous
+            raise
+        self.builders.pop(uid, None)
+        return result
+
+    def builder_value(self, uid: int, text: str):
+        builder = self.builders[uid]
+        if builder.expires_at < time.monotonic():
+            self.builders.pop(uid)
+            raise UserProblem("Время набора счёта истекло. Пришлите компанию и дату заново.")
+        if builder.selected is None:
+            return self.builder_menu(uid)
+        number = explicit_decimal(text, places=2 if builder.price is None else 3)
+        try:
+            if builder.price is None:
+                builder.price = PreviewLineOverride(line_number=len(builder.rows) + 1,
+                    price=number, currency=builder.catalog.currency)
+                return "Введите количество, например 1 или 2,5."
+            item = builder.catalog.services[builder.selected]
+            row = ServiceSelection(query=item.display_name, quantity=number)
+        except ValidationError:
+            raise UserProblem("Укажите допустимое число: цена неотрицательная, количество больше нуля.") from None
+        builder.rows += (row,)
+        builder.edits += (builder.price,)
+        builder.ids += (item.service_id,)
+        builder.selected = None
+        builder.price = None
+        return self.builder_menu(uid)
+
     async def prepare_command(self, uid: int, command: InvoiceCommand, request_id: str,
                               context: DraftContext | None = None) -> ConfirmationPrompt:
+        if (not command.services and (context is None or context.prepared is None)
+                and getattr(self.service.onec, "write_capable", False) is True
+                and hasattr(self.service.onec, "invoice_catalog")):
+            selected = self.contexts[uid].selected_client_id
+            if selected is None:
+                try:
+                    client = await self.service.onec.resolve_client(command.client)
+                except ClientChoiceRequired as exc:
+                    return self.show_client_choices(uid, command, exc.choices)
+                return self.show_client_choices(uid, command, ClientCandidates(candidates=(
+                    ClientCandidate(client_id=client.client_id, display_name=client.display_name,
+                        full_name=client.display_name),)))
+            catalog = InvoiceCatalog.model_validate(await asyncio.wait_for(
+                self.service.onec.invoice_catalog(selected), self.service.timeout))
+            if not catalog.services:
+                raise UserProblem("В 1С нет доступных услуг.")
+            self.pending.pop(uid, None)
+            self.builders[uid] = InvoiceBuilder(token=secrets.token_hex(16), command=command,
+                catalog=catalog, expires_at=time.monotonic() + 3600)
+            return self.builder_menu(uid)
         try:
             prepared = await self.service.prepare(command, request_id, uid,
                 existing=context.prepared if context else None, old_command=context.command if context else None,

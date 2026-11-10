@@ -474,6 +474,23 @@ class FirstBit:
                 return rows
         raise UserProblem("Справочник услуг превышает безопасный предел поиска; уточните настройки интеграции.")
 
+    async def invoice_catalog(self, client_id):
+        from app.invoice_builder import InvoiceCatalog
+        await self.check_metadata()
+        company = await self._record("Catalog_Companies", client_id)
+        if company.IsFolder or company.Inactive:
+            raise UserProblem("Выбранная компания недоступна.")
+        contract = await self._contract(company)
+        currency = await self._record("Catalog_Currencies", contract.AccountsCurrency_Key)
+        codes = {"784": "AED", "840": "USD", "978": "EUR", "826": "GBP", "643": "RUB"}
+        if currency.Code not in codes:
+            raise UserProblem("Валюта договора не поддерживается.")
+        rows = await self._service_names()
+        return InvoiceCatalog(currency=codes[currency.Code], services=tuple(
+            ResolvedService(service_id=str(row.Ref_Key), display_name=row.Description, code=row.Code or None)
+            for row in sorted(rows, key=lambda row: (row.Description.casefold(), str(row.Ref_Key)))
+            if not (row.DeletionMark or row.IsFolder or row.Inactive) and row.ItemType == "Service"))
+
     async def _contract(self, company):
         if company.ContractByDefault_Key != ZERO:
             default = await self._record("Catalog_CompanyContracts", company.ContractByDefault_Key)

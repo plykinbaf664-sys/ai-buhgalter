@@ -1,5 +1,7 @@
 # Invoice system map
 
+Production requests naming a company/date without services enter a typed process-local builder: explicit company selection, full paged service catalogue, unit net price, then quantity for each chosen service. Completing composition prepares a new preview with explicit initial overrides; separate preview confirmation enters the existing Invoice/TaxInvoice/PDF workflow. Catalogue data stays outside AI context. Prices/quantities are user values; historical accounting/UOM/VAT evidence remains required. `/cancel` abandons the builder; restart or one-hour inactivity invalidates it.
+
 This document owns state transitions. Financial source rules, field mapping, security controls and test commands live in the linked specialist guides.
 
 ## 1. Admission and delivery receipt

@@ -211,6 +211,52 @@ def test_explicit_add_to_preview_works_without_model_call(flow):
     assert current.preview.digest != old.preview.digest
 
 
+def test_catalog_builder_collects_price_and_quantity_before_preview(flow):
+    bot = flow["client"].app.state.bot
+    bot.service.onec.write_capable = True
+    send(flow, "Сформируй счёт для ООО Синтетика за сентябрь 2026")
+    choice = flow["sent"][-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    assert choice.startswith("client:")
+    press(flow, choice)
+    builder = bot.builders[123]
+    assert 123 not in bot.pending
+    payroll = next(i for i, item in enumerate(builder.catalog.services) if item.service_id == ref(15))
+    old_token = builder.token
+    press(flow, f"build:{builder.token}:item{payroll}")
+    send(flow, "150")
+    assert "количество" in flow["sent"][-1]["text"]
+    send(flow, "0")
+    assert bot.builders[123].price.price == 150 and not builder.rows
+    send(flow, "2")
+    assert builder.rows[0].quantity == 2 and 123 not in bot.pending
+    press(flow, f"build:{old_token}:done")
+    assert 123 not in bot.pending
+    press(flow, f"build:{builder.token}:done")
+    assert 123 not in bot.builders
+    result = prepared(flow)
+    assert len(result.preview.lines) == 1
+    assert result.preview.lines[0].service_id == ref(15)
+    assert result.preview.lines[0].price == 150
+    assert result.preview.lines[0].quantity == 2
+    assert result.preview.total == 315
+    assert all(call.method == "GET" for call in flow["fixture"].calls)
+
+
+def test_catalog_builder_pages_include_all_active_services(flow):
+    bot = flow["client"].app.state.bot
+    bot.service.onec.write_capable = True
+    items = flow["fixture"].records["Catalog_Items"]
+    items.extend({**items[0], "Ref_Key": ref(100 + i), "Description": f"Service {i}"} for i in range(12))
+    send(flow, "Сформируй счёт для ООО Синтетика за сентябрь 2026")
+    press(flow, flow["sent"][-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+    builder = bot.builders[123]
+    assert len(builder.catalog.services) == 14
+    press(flow, f"build:{builder.token}:page1")
+    assert builder.page == 1
+    callbacks = [button["callback_data"] for row in flow["sent"][-1]["reply_markup"]["inline_keyboard"] for button in row]
+    assert any(value.endswith(":item13") for value in callbacks)
+
+
 def test_explicit_two_additions_preserve_literal_service_names():
     from app.ai import literal_add_preview_edit
     intent = literal_add_preview_edit(

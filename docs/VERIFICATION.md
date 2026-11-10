@@ -1,5 +1,9 @@
 # Verification guide
 
+## 2026-11-10 catalogue builder
+
+Linux candidate `20261110-catalog-builder`: full suite 845 passed, four known baseline failures (confirmation wording/expiry, old application smoke, inclusive-price wording). New tests exercise company selection, service catalogue paging, explicit price then quantity, invalid numeric input, stale menu buttons, and controlled draft confirmation/restart. Real production GET-only metadata/catalogue check returned 311 services. No real financial mutation or human Telegram E2E was performed; existing native TaxInvoice/PDF workflow is reused. Historical accounting evidence is still required, while builder prices and quantities are entered explicitly.
+
 ## 2026-11-10 preview additions and linked Tax Invoice
 
 Focused synthetic suites `test_preview_overrides.py`, `test_preview_editor_ai.py`, `test_firstbit_production.py`, `test_firstbit_tax.py`, and `test_tax_invoice_flow.py` passed 163/163 locally. They cover explicit add syntax and a frozen preview with two added catalog services through one Invoice, linked TaxInvoice row read-back and native-format PDF. On Linux, the full candidate suite had 843 passed and the same four failures reproduced on the prior release. A protected-environment `server_control.py check --deep` returned READY with production metadata GET, real synthetic AI parsing, matching webhook, zero pending updates and `writes=false`. Release `20261110-add-preview-tax` was activated; local/public health report `firstbit_write` and the unit is active. No real FirstBit create/post/TaxInvoice/PDF or human Telegram replay was attempted for this change. Restart invalidated process-local previews. [Rollout plan](../.agent/plans/preview-add-service-tax-production.md).

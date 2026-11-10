@@ -387,6 +387,9 @@ def test_application_confirm_restart_retry_keeps_one_draft_and_tells_the_truth(t
     from app.config import Settings
     from app.main import create_app
     fixture = WriteFixture()
+    source = fixture.records['Document_InventoryExpense'][0]
+    source['Inventory'] = source['Inventory'][:1]
+    source['DocumentAmount'] = source['PaymentTermsStages'][0]['Amount'] = '1050.00'
     path = tmp_path / 'state/operations.sqlite'
     backend = provider(fixture, path)
     settings = Settings(token='123:' + 'x' * 32, webhook_secret='y' * 32, allowed_users=frozenset({123}),
@@ -412,6 +415,17 @@ def test_application_confirm_restart_retry_keeps_one_draft_and_tells_the_truth(t
         assert client.post('/telegram/webhook', headers=headers,
             json=text_update(1, 'Сформируй счет для ООО Синтетика за сентябрь 2026 года')).status_code == 200
         assert fixture.posts == 0
+        def click(number, data):
+            assert client.post('/telegram/webhook', headers=headers, json={'update_id': number,
+                'callback_query': {'id': str(number), 'from': {'id': 123, 'is_bot': False},
+                    'data': data, 'message': {'message_id': 1, 'chat': {'id': 123, 'type': 'private'}}}}).status_code == 200
+        click(10, messages[-1]['reply_markup']['inline_keyboard'][0][0]['callback_data'])
+        builder = app.state.bot.builders[123]
+        click(11, f'build:{builder.token}:item0')
+        for number, value in ((12, '1200'), (13, '2')):
+            assert client.post('/telegram/webhook', headers=headers, json=text_update(number, value)).status_code == 200
+        assert fixture.posts == 0
+        click(14, f'build:{builder.token}:done')
         prompt = next(body for body in reversed(messages) if body.get('reply_markup'))
         button = prompt['reply_markup']['inline_keyboard'][0][0]
         assert 'черновик' in button['text']
