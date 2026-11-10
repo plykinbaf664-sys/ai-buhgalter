@@ -190,7 +190,13 @@ class InvoiceService:
                             edit_source_id = old_line.source_id or source_id
                     overrides.append(ResolvedPreviewLineOverride(**edit.model_dump(),
                         source_line_number=source_line_number, source_id=edit_source_id))
+            if command.catalog_pricing:
+                overrides = [ResolvedPreviewLineOverride(**edit.model_dump())
+                             for edit in (command.initial_overrides or command.preview_overrides)]
+                selections = [ResolvedServiceSelection(service_id=s.service_id, quantity=s.quantity)
+                              for s in selections]
             resolved = ResolvedInvoiceCommand(
+                catalog_pricing=command.catalog_pricing,
                 client_id=client.client_id, year=period.year if period else None, month=period.month if period else None,
                 invoice_date=command.invoice_date or date.today(), service_period=period,
                 services=tuple(selections), tax=command.tax, previous=command.previous,
@@ -202,7 +208,7 @@ class InvoiceService:
                 self.onec.resolve_basis(resolved), self.timeout))
             if basis.preview is None:
                 raise ValueError("Provider did not return a preview")
-            if command.initial_overrides:
+            if command.initial_overrides and not command.catalog_pricing:
                 source = basis.preview.historical_proposal
                 if source is None:
                     raise UserProblem("Для первоначальных сумм нужен проверенный исторический образец.")
@@ -260,7 +266,9 @@ class InvoiceService:
                     source_id=selections[index].source_id if len(selections) == len(basis.preview.lines) else None,
                     source_line_number=selections[index].source_line_number if len(selections) == len(basis.preview.lines) else None)
                 for index, line in enumerate(basis.preview.lines)),
-                "preview_source_id": (next((line.source_id for line in basis.preview.lines if line.source_id), None)
+                "preview_source_id": (basis.preview.historical_proposal.source_id
+                    if command.catalog_pricing and basis.preview.historical_proposal is not None else
+                    next((line.source_id for line in basis.preview.lines if line.source_id), None)
                     or resolved.preview_source_id)})
             prepared = PreparedInvoice(request=resolved, basis=basis, display_name=client.display_name)
             event(request_id=request_id, user_id=user_id, stage="resolve", status="success",

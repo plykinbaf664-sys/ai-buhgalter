@@ -69,7 +69,9 @@ def historical_preview_text(preview: InvoicePreview) -> str:
     parts.extend(("", f"Всего без НДС: {money(preview.subtotal)} {preview.currency}",
                   f"НДС: {money(preview.tax_amount)} {preview.currency}",
                   f"Итого: {money(preview.total)} {preview.currency}", "",
-                  ("Основа — указанный счёт. Ручные изменения отмечены ниже; проверьте значения."
+                  ("Цена и количество заданы вами. Проверьте услуги и итоговую сумму."
+                   if preview.reference == "CATALOG user prices" else
+                   "Основа — указанный счёт. Ручные изменения отмечены ниже; проверьте значения."
                    if preview.user_overrides else
                    "Цена и количество взяты из указанного счёта. Проверьте их актуальность.")))
     if preview.user_overrides:

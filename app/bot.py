@@ -1179,7 +1179,7 @@ class Bot:
         if not builder.rows:
             raise UserProblem("Выберите хотя бы одну услугу.")
         command = InvoiceCommand(**{**builder.command.model_dump(), "services": builder.rows,
-            "initial_overrides": builder.edits})
+            "initial_overrides": builder.edits, "catalog_pricing": True})
         previous = self.contexts[uid]
         self.contexts[uid] = DraftContext(draft=InvoiceDraft.from_command(command),
             selected_client_id=previous.selected_client_id,

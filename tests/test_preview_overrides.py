@@ -214,6 +214,9 @@ def test_explicit_add_to_preview_works_without_model_call(flow):
 def test_catalog_builder_collects_price_and_quantity_before_preview(flow):
     bot = flow["client"].app.state.bot
     bot.service.onec.write_capable = True
+    source = flow['fixture'].records['Document_InventoryExpense'][0]
+    source['Inventory'] = [row for row in source['Inventory'] if row['Item_Key'] != ref(15)]
+    source['DocumentAmount'] = '3150.00'
     send(flow, "Сформируй счёт для ООО Синтетика за сентябрь 2026")
     choice = flow["sent"][-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
     assert choice.startswith("client:")
@@ -239,6 +242,16 @@ def test_catalog_builder_collects_price_and_quantity_before_preview(flow):
     assert result.preview.lines[0].price == 150
     assert result.preview.lines[0].quantity == 2
     assert result.preview.total == 315
+    assert result.request.catalog_pricing
+    text = 'У пункта 1 сделай цену 200 AED'
+    send(flow, text, [price(text, '200', 1)])
+    assert prepared(flow).preview.total == 420
+    send(flow, 'Добавь Payroll services 2 штуки, по цене 150 AED, НДС 5%')
+    assert [line.price for line in prepared(flow).preview.lines] == [200, 150]
+    send(flow, 'Удали пункт 1')
+    assert len(prepared(flow).preview.lines) == 1
+    assert prepared(flow).preview.total == 315
+    assert prepared(flow).request.catalog_pricing
     assert all(call.method == "GET" for call in flow["fixture"].calls)
 
 

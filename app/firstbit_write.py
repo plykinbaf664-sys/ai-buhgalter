@@ -9,6 +9,7 @@ import re
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
+from types import SimpleNamespace
 from urllib.parse import quote, urlencode
 from uuid import UUID, uuid4
 import xml.etree.ElementTree as ET
@@ -315,6 +316,8 @@ class FirstBitWrite(FirstBit):
 
     async def _plan(self, preview, client_id):
         await self._schema()
+        from app.firstbit_catalog import CATALOG_REFERENCE, accounting_rows
+        catalog = preview.reference == CATALOG_REFERENCE
         history = preview.historical_proposal
         if history is None:
             raise UserProblem('Запись заблокирована: поставщик договора и образца должен совпадать.')
@@ -343,7 +346,7 @@ class FirstBitWrite(FirstBit):
             return value
 
         for source in sources.values():
-            if source.AmountVATIn != preview.price_includes_tax:
+            if not catalog and source.AmountVATIn != preview.price_includes_tax:
                 raise UserProblem('Режим цены исторического образца изменился. Подготовьте новый preview.')
             if (str(source.Company_Key) != client_id or str(source.Contract_Key) != history.contract_id
                     or str(source.Entity_Key) != history.entity_id
@@ -385,28 +388,33 @@ class FirstBitWrite(FirstBit):
         for key in HEADER_VALUES:
             references.append(AccountingReference(role='header:'+key, reference_id=json.dumps(getattr(primary,key)), label=key))
         uom_types = []
+        catalog_rows = []
+        if catalog:
+            catalog_rows, catalog_evidence = await accounting_rows(self, preview, primary)
+            evidence.extend(catalog_evidence)
         for index, line in enumerate(preview.lines, 1):
             source = sources[line.source_id or history.source_id]
-            matches = [row for row in source.Inventory if row.LineNumber == line.source_line_number]
-            if len(matches) != 1 or str(matches[0].Item_Key) != line.service_id:
+            matches = [row for row in source.Inventory if row.LineNumber == line.source_line_number] if not catalog else []
+            if not catalog and (len(matches) != 1 or str(matches[0].Item_Key) != line.service_id):
                 raise UserProblem('Источник строки изменён. Запись заблокирована.')
-            row = matches[0]
-            if str(row.VATRate_Key) != line.tax.tax_id:
+            row = SimpleNamespace(**catalog_rows[index - 1]) if catalog else matches[0]
+            if not catalog and str(row.VATRate_Key) != line.tax.tax_id:
                 raise UserProblem('Изменённый налог требует штатной проверки заполнения в 1С. Запись заблокирована.')
             for key in LINE_GL:
                 await reference(f'line:{index}:{key}', 'ChartOfAccounts_GeneralChartOfAccounts', getattr(row, key))
             for key, entity in LINE_REFS.items():
                 await reference(f'line:{index}:{key}', entity, getattr(row, key))
             references.append(AccountingReference(role=f'line:{index}:ConnectionKey',
-                reference_id=str(row.ConnectionKey), label='Historical row connection'))
+                reference_id=str(row.ConnectionKey), label='New row' if catalog else 'Historical row connection'))
 
             references.append(AccountingReference(role=f'line:{index}:UnitOfMeasure', reference_id=str(row.UnitOfMeasure), label=line.uom))
             uom_types.append(row.UnitOfMeasure_Type)
         try:
-            review = ExecutionReview(policy=('standalone_invoice_from_historical_v2' if source_links
+            review = ExecutionReview(policy=('catalog_services_v1' if catalog else 'standalone_invoice_from_historical_v2' if source_links
                 else 'confirmed_historical_carryover_v1'), schema_sha256=self.schema_sha256,
                 payload_sha256='0' * 64, evidence_sha256=hashlib.sha256(''.join(evidence).encode()).hexdigest(),
-                references=tuple(references), payment_date=preview.invoice_date, price_date=primary.PriceDate,
+                references=tuple(references), payment_date=preview.invoice_date,
+                price_date=datetime.combine(preview.invoice_date, time()) if catalog else primary.PriceDate,
                 line_uom_types=tuple(uom_types))
             payload = self._payload(preview, review, client_id)
             return ExecutionReview(**{**review.model_dump(), 'payload_sha256': hashlib.sha256(_canonical(payload)).hexdigest()})

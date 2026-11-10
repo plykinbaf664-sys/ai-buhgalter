@@ -274,11 +274,11 @@ class AccountingReference(StrictModel):
 
 class ExecutionReview(StrictModel):
     # Adapter-produced proposal; never accepted from language/intent models.
-    policy: Literal["confirmed_historical_carryover_v1", "standalone_invoice_from_historical_v2"]
+    policy: Literal["confirmed_historical_carryover_v1", "standalone_invoice_from_historical_v2", "catalog_services_v1"]
     schema_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     payload_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-    references: tuple[AccountingReference, ...] = Field(min_length=1, max_length=100)
+    references: tuple[AccountingReference, ...] = Field(min_length=1, max_length=300)
     payment_date: InvoiceDate
     price_date: Annotated[datetime, Field(ge=datetime(2000, 1, 1), le=datetime(2100, 12, 31))]
     line_uom_types: tuple[Literal["StandardODATA.Catalog_UOMClassifier", "StandardODATA.Catalog_UOM"], ...] = Field(min_length=1, max_length=20)
@@ -351,6 +351,7 @@ class InvoicePreview(StrictModel):
 
 
 class InvoiceCommand(StrictModel):
+    catalog_pricing: bool = False
     action: Literal["create_invoice"] = "create_invoice"
     client: str = Field(min_length=2, max_length=200)
     # year/month are accepted for the existing period command contract only.
@@ -414,6 +415,15 @@ class ClientCandidates(StrictModel):
 
 
 class ResolvedInvoiceCommand(StrictModel):
+    catalog_pricing: bool = False
+
+    @model_serializer(mode="wrap")
+    def compatible_snapshot(self, handler):
+        result = handler(self)
+        if not self.catalog_pricing:
+            result.pop("catalog_pricing", None)
+        return result
+
     client_id: str = Field(min_length=1, max_length=200)
     year: int | None = Field(default=None, ge=2000, le=2100)
     month: int | None = Field(default=None, ge=1, le=12)

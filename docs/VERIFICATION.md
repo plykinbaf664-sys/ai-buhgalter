@@ -1,5 +1,31 @@
 # Verification guide
 
+## 2026-11-11 catalogue prices independent of service history
+
+Linux candidate `20261110-catalog-prices`: `python -m pytest -q --tb=no`
+returned 856 passed and the same four pre-existing failures as the prior release
+(two AI confirmation wording/expiry cases, application smoke, inclusive-price case).
+Focused Windows adapter/preview/write/production/journal suite: 182 passed.
+Final catalogue and wizard regression selection: 16 passed, including user price
+changes, adding a repeated service and deleting the first row without history.
+New synthetic production tests cover absent-history catalogue services, default
+5% VAT, refresh, confirmed Invoice → TaxInvoice → PDF, restart without duplicate,
+missing input/accounting, ambiguous defaults, metadata drift and 20 separate rows.
+
+Real production contact: GET-only catalogue/configuration preparation for the
+reported service succeeded, with 3500 × 2 net, VAT 350, total 7350 AED;
+`catalog_services_v1` execution review and stable refresh were verified. HTTP
+request hook rejected every method except GET (85 GETs). No real financial
+create/post/PDF or human Telegram E2E was performed for this change. The existing
+native write workflow remains confirmation-gated. Header/accounting context still
+uses a validated prior company document; service prices/quantities/taxes do not.
+Deployed release `20261110-catalog-prices`; local/public health is OK in
+firstbit_write mode. Deep server check returned READY: matching webhook, zero
+pending updates, unsigned webhook rejected, production metadata GET and real AI
+check passed, writes=false. Only the invoice service was restarted; journal and
+runtime ENV were preserved. Release directory traversal permission was corrected
+after an initial CHDIR startup failure, then startup/readiness succeeded.
+
 ## 2026-11-10 catalogue builder
 
 Linux candidate `20261110-catalog-builder`: full suite 845 passed, four known baseline failures (confirmation wording/expiry, old application smoke, inclusive-price wording). New tests exercise company selection, service catalogue paging, explicit price then quantity, invalid numeric input, stale menu buttons, and controlled draft confirmation/restart. Real production GET-only metadata/catalogue check returned 311 services. No real financial mutation or human Telegram E2E was performed; existing native TaxInvoice/PDF workflow is reused. Historical accounting evidence is still required, while builder prices and quantities are entered explicitly.

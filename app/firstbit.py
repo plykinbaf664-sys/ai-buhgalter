@@ -614,6 +614,9 @@ class FirstBit:
         if company.IsFolder or company.Inactive:
             raise UserProblem("Компания неактивна или является папкой.")
         contract = await self._contract(company)
+        if command.catalog_pricing:
+            from app.firstbit_catalog import resolve_catalog_basis
+            return await resolve_catalog_basis(self, command, company, contract)
         default_history = None
         if not command.services:
             default_history = await self._history_rows(company, contract, command)
@@ -894,7 +897,7 @@ class FirstBit:
             user_overrides=tuple(e.user_edit() for e in command.preview_overrides),
             subtotal=sum((r.subtotal for r in lines), Decimal(0)),
             tax_amount=sum((r.tax_amount for r in lines), Decimal(0)), total=sum((r.total for r in lines), Decimal(0)),
-            reference="READONLY historical proposal", previous_reference=source.Number,
+            reference="CATALOG user prices" if command.catalog_pricing else "READONLY historical proposal", previous_reference=source.Number,
             historical_proposal=HistoricalProposal(source_id=str(source.Ref_Key), source_number=source.Number,
                 source_date=source.Date.date(), contract_id=str(contract.Ref_Key), contract_name=contract.Description,
                 entity_id=str(entity.Ref_Key),

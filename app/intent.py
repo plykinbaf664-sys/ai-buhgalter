@@ -149,6 +149,7 @@ class InvoiceIntent(StrictModel):
 
 
 class InvoiceDraft(StrictModel):
+    catalog_pricing: bool = False
     client: str | None = None
     invoice_date: date | None = None
     service_period: ServicePeriod | None = None
@@ -163,7 +164,7 @@ class InvoiceDraft(StrictModel):
 
     @classmethod
     def from_command(cls, command: InvoiceCommand):
-        return cls(client=command.client, invoice_date=command.invoice_date, service_period=command.period,
+        return cls(catalog_pricing=command.catalog_pricing, client=command.client, invoice_date=command.invoice_date, service_period=command.period,
                    services=command.services, tax=command.tax, previous=command.previous,
                    preview_overrides=command.preview_overrides,
                    initial_overrides=command.initial_overrides,
@@ -174,7 +175,7 @@ class InvoiceDraft(StrictModel):
             raise UserProblem("Укажите компанию для счёта. Остальные параметры сохранены.")
         if self.incomplete_date is not None:
             raise UserProblem("Укажите число для даты счёта. Остальные параметры сохранены.")
-        return InvoiceCommand(client=self.client, invoice_date=self.invoice_date or date.today(),
+        return InvoiceCommand(catalog_pricing=self.catalog_pricing, client=self.client, invoice_date=self.invoice_date or date.today(),
                               service_period=self.service_period, services=self.services,
                               tax=self.tax, previous=self.previous, legacy_period=self.legacy_period,
                               preview_overrides=self.preview_overrides, initial_overrides=self.initial_overrides)

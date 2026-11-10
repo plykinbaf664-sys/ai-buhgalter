@@ -21,8 +21,11 @@ def synthetic_metadata():
         "Catalog_CompanyContracts": {
             "Edm.Guid": "Ref_Key Owner_Key Entity_Key AccountsCurrency_Key",
             "Edm.Boolean": "DeletionMark Inactive", "Edm.String": "Description"},
-        "Catalog_Items": {"Edm.Guid": "Ref_Key", "Edm.Boolean": "DeletionMark IsFolder Inactive",
-            "Edm.String": "Description ItemType Code"},
+        "Catalog_Items": {"Edm.Guid": "Ref_Key UnitOfMeasure_Key BusinessActivity_Key VATRate_Key", "Edm.Boolean": "DeletionMark IsFolder Inactive",
+            "Edm.String": "Description ItemType Code DataVersion"},
+        "InformationRegister_ItemsGLAccounts": {
+            "Edm.Guid": "Entity_Key Item_Key GLAccount_Key SalesRevenueGLAccount_Key OutputVATGLAccount_Key TradeDiscountsGLAccount_Key",
+            "Edm.String": "ItemType"},
         "Catalog_Entities": {"Edm.Guid": "Ref_Key", "Edm.Boolean": "DeletionMark",
             "Edm.String": "Description DescriptionFull"},
         "Catalog_Currencies": {"Edm.Guid": "Ref_Key", "Edm.Boolean": "DeletionMark", "Edm.String": "Code Description"},
@@ -48,6 +51,12 @@ def synthetic_metadata():
                 SubElement(entity, "Property", Name=field, Type=kind)
         if name != "HistoryRow":
             SubElement(container, "EntitySet", Name=name, EntityType="StandardODATA." + name)
+    item = schema.find("EntityType[@Name='Catalog_Items']")
+    SubElement(item, 'NavigationProperty', Name='UnitOfMeasure',
+        Relationship='StandardODATA.Catalog_Items_UnitOfMeasure', FromRole='Begin', ToRole='End')
+    association = SubElement(schema, 'Association', Name='Catalog_Items_UnitOfMeasure')
+    SubElement(association, 'End', Role='Begin', Type='StandardODATA.Catalog_Items', Multiplicity='*')
+    SubElement(association, 'End', Role='End', Type='StandardODATA.Catalog_UOMClassifier', Multiplicity='0..1')
     return tostring(schema)
 
 
@@ -64,6 +73,7 @@ class FirstBitFixture:
             "Catalog_CompanyContracts": [{"Ref_Key": ref(2), "DeletionMark": False, "Owner_Key": ref(1),
                 "Inactive": False, "Description": "Synthetic contract", "Entity_Key": ref(3), "AccountsCurrency_Key": ref(4)}],
             "Catalog_Items": [{"Ref_Key": ref(5), "DeletionMark": False, "IsFolder": False, "Inactive": False,
+                "DataVersion": "item-v1", "UnitOfMeasure_Key": ref(7), "BusinessActivity_Key": ref(0), "VATRate_Key": ref(6),
                 "Description": "Accounting and bookkeeping services", "ItemType": "Service", "Code": "SYN-001"}],
             "Catalog_Entities": [{"Ref_Key": ref(3), "DeletionMark": False, "Description": "Synthetic issuer",
                 "DescriptionFull": "Synthetic issuer"}],

@@ -67,6 +67,10 @@ class WriteFixture(FirstBitFixture):
         self.created, self.posts = [], 0
         self.lookup_extra, self.created_ref = [], ref(90)
         self.lose_response = None
+        self.records['InformationRegister_ItemsGLAccounts'] = [{
+            'Entity_Key': ref(0), 'Item_Key': ref(0), 'ItemType': 'Service',
+            'GLAccount_Key': ref(26), 'SalesRevenueGLAccount_Key': ref(27),
+            'OutputVATGLAccount_Key': ref(26), 'TradeDiscountsGLAccount_Key': ref(0)}]
         source = self.records['Document_InventoryExpense'][0]
         source.update(DataVersion='source-version', Comment='', AccountingCurrency_Key=ref(4),
             NationalCurrency_Key=ref(4), BankAccount_Key=ref(21), PaymentTerms_Key=ref(22),
