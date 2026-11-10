@@ -86,6 +86,69 @@ def test_complete_production_adapter_contract_and_restart_reuses_both_documents(
     asyncio.run(scenario())
 
 
+def test_added_preview_service_reaches_invoice_and_linked_tax_pdf(tmp_path):
+    from decimal import Decimal
+    from app.domain import InvoiceCommand, PreviewLineOrigin, ServiceSelection
+    from app.intent import IntentDraftMutation, apply_draft_mutations
+    fixture = TaxFixture()
+    for number, name in ((15, 'Payroll services'), (16, 'AML consulting')):
+        fixture.records['Catalog_Items'].append({**fixture.records['Catalog_Items'][0],
+            'Ref_Key': ref(number), 'Description': name, 'Code': f'SYN-{number:03}'})
+    source = fixture.records['Document_InventoryExpense'][0]
+    row = {**source['Inventory'][0], 'LineNumber': 3, 'Item_Key': ref(15),
+        'Content': 'Payroll services', 'ConnectionKey': '3', 'Quantity': '1',
+        'Price': '250.00', 'Amount': '250.00', 'AmountTotal': '262.50', 'VATAmount': '12.50'}
+    source['Inventory'].append(row)
+    source['Inventory'].append({**row, 'LineNumber': 4, 'Item_Key': ref(16),
+        'Content': 'AML consulting', 'ConnectionKey': '4'})
+    source['DocumentAmount'] = '3675.00'
+    source['PaymentTermsStages'][0]['Amount'] = '3675.00'
+    ui = SyntheticNativeUI(fixture)
+
+    async def scenario():
+        provider = backend(fixture, tmp_path/'private/operations.sqlite', ui)
+        try:
+            initial = await prepare(provider)
+            assert len(initial.preview.lines) == 2
+            command = InvoiceCommand(client='ООО Синтетика', invoice_date=initial.preview.invoice_date,
+                services=tuple(ServiceSelection(query=line.description, quantity=line.quantity)
+                    for line in initial.preview.lines))
+            line_ids = tuple(f'original:{index}' for index in range(1, 3))
+            origins = {line_id: PreviewLineOrigin(service_id=line.service_id,
+                source_id=line.source_id, source_line_number=line.source_line_number)
+                for line_id, line in zip(line_ids, initial.preview.lines)}
+            edited, ids, new_origins, selected, issues = apply_draft_mutations(
+                initial, command, line_ids, origins,
+                (IntentDraftMutation(kind='add', service='Payroll services', quantity=Decimal(2), price=Decimal(150),
+                    currency='AED'), IntentDraftMutation(kind='add', service='AML consulting',
+                    quantity=Decimal(1), price=Decimal(3500), currency='AED')))
+            assert not issues and len(ids) == 4
+            prepared = await InvoiceService(provider, journal=provider.journal,
+                allow_real_writes=True).prepare(edited, 'add-preview', 123,
+                existing=initial, old_command=command, selected_service_ids=selected,
+                selected_line_origins={index + 1: new_origins[key] for index, key in enumerate(ids)
+                    if key in new_origins})
+            assert prepared.preview.write_blocker is None
+            assert [line.service_id for line in prepared.preview.lines] == [ref(5), ref(5), ref(15), ref(16)]
+            assert prepared.preview.lines[-2].price == 150
+            assert prepared.preview.lines[-2].total == 315
+            assert prepared.preview.lines[-1].price == 3500
+            assert prepared.preview.lines[-1].total == 3675
+            assert all(call.method == 'GET' for call in fixture.calls)
+            ui.prepared = prepared
+            result = await InvoiceService(provider, journal=provider.journal,
+                allow_real_writes=True).execute(prepared, 'confirmed', 123)
+            assert result.invoice.posted and result.tax_invoice.posted and result.pdf
+            assert len(fixture.created[0]['Inventory']) == len(fixture.tax[0]['Inventory']) == 4
+            assert [row['Item_Key'] for row in fixture.created[0]['Inventory'][-2:]] == [ref(15), ref(16)]
+            assert [row['Item'] for row in fixture.tax[0]['Inventory'][-2:]] == [ref(15), ref(16)]
+            assert [row['AmountTotal'] for row in fixture.tax[0]['Inventory'][-2:]] == [315, 3675]
+            assert fixture.posts == ui.posts == ui.generates == ui.prints == 1
+        finally:
+            await provider.aclose()
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('fault',['post_before_commit','post_after_commit','generate_before_commit','generate_after_commit','tax_post_before_commit','tax_post_after_commit'])
 def test_real_adapter_lost_native_response_never_repeats_a_mutation(tmp_path,fault):
     fixture=TaxFixture();ui=SyntheticNativeUI(fixture,auto_posted=not fault.startswith('tax_post'));ui.fault=fault;path=tmp_path/'private/operations.sqlite'

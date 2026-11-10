@@ -152,11 +152,73 @@ def initial_line(text, service, quantity=None, price=None):
 
 
 def send_draft_changes(flow, text, changes, *, voice=False):
-    flow["outputs"].append({"action": "edit", "client_change": None, "date_change": None,
-        "period_change": None, "line_changes": [], "tax_change": None,
-        "previous_hint_request": None, "clarification": None, "preview_changes": [],
-        "initial_lines": [], "draft_changes": changes})
+    from app.ai import literal_add_preview_edit, literal_numbered_preview_edit
+    from app.language import normalize_request_text
+    normalized = normalize_request_text(text)
+    if literal_add_preview_edit(normalized) is None and literal_numbered_preview_edit(normalized) is None:
+        flow["outputs"].append({"action": "edit", "client_change": None, "date_change": None,
+            "period_change": None, "line_changes": [], "tax_change": None,
+            "previous_hint_request": None, "clarification": None, "preview_changes": [],
+            "initial_lines": [], "draft_changes": changes})
     send(flow, text, voice=voice)
+
+
+@pytest.mark.parametrize("flow", [3], indirect=True)
+def test_literal_numbered_repair_and_deletion_in_one_message(flow):
+    original = prepared(flow)
+    calls_before = len(flow["calls"])
+    send(flow, "Исправить пункт 1\nAML consulting 3500 AED + 5% НДС\nУдалить пункты 2,3,4")
+    current = prepared(flow)
+    assert len(flow["calls"]) == calls_before  # explicit syntax needs no model call
+    assert len(current.preview.lines) == 1
+    assert current.preview.lines[0].service_id == original.preview.lines[0].service_id
+    assert current.preview.lines[0].description == "AML consulting"
+    assert current.preview.lines[0].price == 3500
+    assert current.preview.lines[0].tax.rate == 5
+
+
+@pytest.mark.parametrize("flow", [3], indirect=True)
+def test_literal_repeated_numbered_deletion(flow):
+    send(flow, "Удали пункт 2, пункт 3, пункт 4")
+    assert len(prepared(flow).preview.lines) == 1
+
+
+@pytest.mark.parametrize("flow", [3], indirect=True)
+@pytest.mark.parametrize("targets", [
+    ("2", "3", "4"),
+    ("удали пункт 2", "пункт 3", "пункт 4"),
+    ("2, пункт 3, пункт 4",),
+])
+def test_model_digit_only_targets_resolve_as_rows(flow, targets):
+    text = "Пожалуйста, удали пункт 2, пункт 3, пункт 4"
+    send_draft_changes(flow, text, [
+        draft_change(text, "delete", target=target)
+        for target in targets])
+    assert len(prepared(flow).preview.lines) == 1
+
+
+def test_explicit_add_to_preview_works_without_model_call(flow):
+    old = prepared(flow)
+    calls_before = len(flow["calls"])
+    send(flow, "Добавь Payroll services 2 штуки, по цене 150 AED, НДС 5%")
+    current = prepared(flow)
+    assert len(flow["calls"]) == calls_before
+    assert len(current.preview.lines) == len(old.preview.lines) + 1
+    added = current.preview.lines[-1]
+    assert added.service_id == ref(15)
+    assert added.quantity == 2 and added.price == 150 and added.tax.rate == 5
+    assert added.total == 315
+    assert current.preview.digest != old.preview.digest
+
+
+def test_explicit_two_additions_preserve_literal_service_names():
+    from app.ai import literal_add_preview_edit
+    intent = literal_add_preview_edit(
+        "Добавь Payroll services 2 штуки, по цене 150 AED, НДС 5%; "
+        "добавь AML consulting, по цене 3500 AED, НДС 5%")
+    assert intent is not None
+    assert [(change.service, change.price) for change in intent.draft_mutations] == [
+        ("Payroll services", 150), ("AML consulting", 3500)]
 
 
 def press(flow, data):

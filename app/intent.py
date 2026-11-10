@@ -365,9 +365,14 @@ _ORDINAL_STEMS = (
 
 def _target_parts(target: str) -> tuple[int | None, str]:
     text = target.casefold().replace("ё", "е")
+    text = re.sub(r"^\s*(?:поменя\w*|измени\w*|исправ\w*|сдела\w*|постав\w*|удал\w*|убер\w*|остав\w*)\s+", "", text)
     # Structured extraction may include the instruction after a valid row reference.
     # That instruction is never part of the service name being matched.
     text = re.split(r"\b(?:поменя\w*|измени\w*|исправ\w*|сдела\w*|постав\w*|удал\w*|убер\w*|остав\w*|количеств\w*|цен\w*)\b", text, maxsplit=1)[0]
+    # A focused extraction can return only the digit span from "пункт 2".
+    # A bare integer is a displayed row number, never a service name.
+    if re.fullmatch(r"\s*№?\s*\d+\s*", text):
+        return int(re.search(r"\d+", text).group()), ""
     number_match = re.search(r"(?:строк\w*|пункт\w*|позици\w*|элемент\w*|номер|№)\s*[:#№-]?\s*(\d+)|(\d+)\s*(?:строк\w*|пункт\w*|позици\w*)", text)
     number = int(next(value for value in number_match.groups() if value)) if number_match else None
     if number is None:
@@ -476,7 +481,7 @@ def apply_draft_mutations(prepared: PreparedInvoice, command: InvoiceCommand,
             continue
         # One spoken command often refers to several displayed items. Expand only
         # explicit numeric lists, never a guessed range or a service-name match.
-        grouped = re.fullmatch(r"\s*(?:пункт\w*|строк\w*|позици\w*)\s*(\d+(?:\s*(?:,|и)\s*(?:(?:пункт\w*|строк\w*|позици\w*)\s*)?\d+)+)\s*", mutation.target or "", re.I)
+        grouped = re.fullmatch(r"\s*(?:(?:пункт\w*|строк\w*|позици\w*)\s*)?(\d+(?:\s*(?:,|и)\s*(?:(?:пункт\w*|строк\w*|позици\w*)\s*)?\d+)+)\s*", mutation.target or "", re.I)
         if mutation.kind in ("delete", "retain") and grouped:
             numbers = [int(number) for number in re.findall(r"\d+", grouped[1])]
             expanded.extend(IntentDraftMutation(kind=mutation.kind, target=f"пункт {number}") for number in numbers)

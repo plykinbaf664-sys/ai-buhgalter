@@ -8,12 +8,13 @@ import httpx
 from openai import APIConnectionError, APIStatusError, omit, pydantic_function_tool
 from pydantic import Field, JsonValue, SecretStr, ValidationError, model_validator
 
-from app.domain import ExternalModel, InvoiceCommand, StrictModel, UserProblem
+from app.domain import ExternalModel, InvoiceCommand, PreviewTaxRequest, StrictModel, UserProblem
 from app.http import ExternalFailure, bounded_request, disable_wire_logs
 from app.model_selection import OpenAIModelSelector
 from app.parser import HELP, MONTHS, parse_command
 from app.validation import validate_json
-from app.intent import InvoiceDraft, InvoiceIntent, ground_intent
+from app.intent import InvoiceDraft, InvoiceIntent, IntentDraftMutation, ground_intent
+from app.numbers import explicit_decimal
 from app.language import LANGUAGE_PROMPT, LanguageIntent, numbered_words, normalize_request_text, explicit_client_phrase, ground_explicit_period
 from app.language import DraftLineChange, InitialInvoiceRequest, PreviewTaxChange, SourceSpan, words
 from datetime import date
@@ -36,6 +37,92 @@ class PreviewEditRequest(StrictModel):
     action: Literal["edit", "other", "cancel", "clarify"]
     draft_changes: tuple[DraftLineChange, ...] = Field(max_length=20)
     clarification: Literal["service", "tax", "unsupported"] | None
+
+
+def literal_numbered_preview_edit(source: str) -> InvoiceIntent | None:
+    """Handle fully explicit numbered edits without depending on model availability.
+
+    The grammar is intentionally narrow: any extra words go through the usual
+    grounded extraction, rather than being silently omitted.
+    """
+    clauses = [part.strip() for part in re.split(r"[\n;]+", source) if part.strip()]
+    # normalize_request_text collapses line breaks before reaching this function.
+    # Split an explicit delete command after a complete edit regardless of layout.
+    if len(clauses) == 1:
+        clauses = [part.strip() for part in re.split(r"(?=\b(?:удали|удалить|убери|убрать)\s+(?:пункт|строк|позици))", clauses[0], flags=re.I) if part.strip()]
+    mutations = []
+    if clauses:
+        edit = re.fullmatch(
+            r"исправ(?:ить|ь)\s+(?:пункт|строку|позицию)\s*(?P<row>\d{1,2})\s*[:,.]?\s+"
+            r"(?P<name>[\w][\w .-]*?)\s+(?P<price>\d[\d\s.,]*)\s+(?P<currency>AED|USD|EUR|GBP|RUB)\s*\+\s*(?P<rate>\d+(?:[.,]\d+)?)\s*%\s*(?:НДС|VAT)",
+            clauses[0], re.I)
+        if edit:
+            name = edit['name'].strip()
+            if not name or name.isdecimal():
+                return None
+            mutations.append(IntentDraftMutation(kind="update", target=f"пункт {edit['row']}",
+                description=name, price=explicit_decimal(edit['price'].strip()),
+                currency=edit['currency'].upper(),
+                tax=PreviewTaxRequest(mode="rate", rate=explicit_decimal(edit['rate'], places=3))))
+            clauses = clauses[1:]
+    for clause in clauses:
+        deletion = re.fullmatch(r"(?:удали|удалить|убери|убрать)\s+(?:пункт\w*|строк\w*|позици\w*)\s*(\d{1,2}(?:\s*,\s*(?:(?:пункт\w*|строк\w*|позици\w*)\s*)?\d{1,2})*)\s*\.?", clause, re.I)
+        if deletion is None:
+            return None
+        for number in re.findall(r"\d+", deletion[1]):
+            mutations.append(IntentDraftMutation(kind="delete", target=f"пункт {number}"))
+    if not mutations:
+        return None
+    return InvoiceIntent(action="edit", client=None, invoice_date=None, service_period=None,
+        services=(), lines_mode="keep", tax=None, previous=None, clarification=None,
+        draft_mutations=tuple(mutations))
+
+
+def literal_add_preview_edit(source: str) -> InvoiceIntent | None:
+    """Read complete add clauses; all financial values remain literal user input."""
+    clauses = [part.strip() for part in re.split(
+        r"\s*;\s*|\s*,\s*(?=добавь\b)|\s+(?=добавь\b)", source, flags=re.I) if part.strip()]
+    if not clauses or not all(re.match(r"^добавь\s+", part, re.I) for part in clauses):
+        return None
+    mutations = []
+    for clause in clauses:
+        body = re.sub(r"^добавь\s+", "", clause, flags=re.I).strip().rstrip(".")
+        body = re.sub(r"^(?:ещё|еще)\s+", "", body, flags=re.I)
+        tax = None
+        rate = re.search(r"(?:\s*,?\s*(?:НДС|VAT)\s*(\d+(?:[.,]\d+)?)\s*%|\s*\+\s*(\d+(?:[.,]\d+)?)\s*%\s*(?:НДС|VAT))$", body, re.I)
+        if rate:
+            tax = PreviewTaxRequest(mode="rate", rate=explicit_decimal(rate[1] or rate[2], places=3))
+            body = body[:rate.start()].strip().rstrip(",")
+        elif re.search(r"\s*,?\s*без\s+(?:НДС|VAT)$", body, re.I):
+            tax = PreviewTaxRequest(mode="without_tax")
+            body = re.sub(r"\s*,?\s*без\s+(?:НДС|VAT)$", "", body, flags=re.I).strip()
+        price = currency = None
+        priced = re.search(r"\s*,?\s*(?:по\s+)?цен[аеуы]\s+(\d[\d\s.,]*)\s+(AED|USD|EUR|GBP|RUB)$", body, re.I)
+        if priced:
+            price = explicit_decimal(priced[1].strip())
+            currency = priced[2].upper()
+            body = body[:priced.start()].strip().rstrip(",")
+        quantity = None
+        counted = re.search(r"\s*,?\s*(\d+(?:[.,]\d+)?)\s*(?:шт\.?|штук(?:и|у)?|единиц\w*)$", body, re.I)
+        if counted:
+            quantity = explicit_decimal(counted[1], places=3)
+            body = body[:counted.start()].strip().rstrip(",")
+        if quantity is None and price is None and tax is None:
+            return None
+        name = body.strip().strip('«»"').strip()
+        if (not name or len(name) > 500 or re.search(r"\b(?:цена|цене|цену|НДС|VAT|количество)\b", name, re.I)
+                or name != body and not body.startswith(('«', '"'))):
+            return None
+        try:
+            mutations.append(IntentDraftMutation(kind="add", service=name,
+                quantity=quantity, price=price, currency=currency, tax=tax))
+        except ValidationError:
+            raise UserProblem("Уточните название, количество, цену и НДС добавляемой услуги.") from None
+    if len(mutations) > 20:
+        raise UserProblem("В одном счёте поддерживается до 20 строк.")
+    return InvoiceIntent(action="edit", client=None, invoice_date=None, service_period=None,
+        services=(), lines_mode="keep", tax=None, previous=None, clarification=None,
+        draft_mutations=tuple(mutations))
 
 
 PREVIEW_EDIT_PROMPT = """The user is editing an ALREADY DISPLAYED invoice preview.
@@ -292,6 +379,9 @@ class CommandInterpreter:
         return Interpretation(command=ground(extraction, text), needs_confirmation=True)
 
     async def _preview_edit(self, text: str, context: InvoiceDraft | None) -> Interpretation | None:
+        literal = literal_numbered_preview_edit(text) or literal_add_preview_edit(text)
+        if literal is not None:
+            return Interpretation(intent=literal, needs_confirmation=True)
         if self.sdk_client is None:
             return None
         model = await self.model_selector.llm() if self.model_selector is not None else self.model
