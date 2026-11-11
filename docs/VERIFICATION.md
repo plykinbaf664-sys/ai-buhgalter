@@ -1,5 +1,32 @@
 # Verification guide
 
+## 2026-11-11 native document-opening cleanup
+
+The latest confirmed operation had one matching Invoice draft, a create dispatch
+claim, no post dispatch claim, no TaxInvoice and delivery ready. Read-only OData
+confirmed draft state. Native opening diagnostics reproduced successful login
+followed by platform session loss; the production process retained Chromium after
+its final opening timeout. The action-level cleanup started too late, after opening.
+
+`FirstBitUI._open_document` now closes on final errors and cancellation, and startup
+detects a failed session before waiting for the outer timeout. Existing bounded
+navigation retry, financial dispatch claims and strict readback remain unchanged.
+Linux targeted UI/production suite: 43 passed. Full Linux suite: 877 passed, the
+same four baseline failures. Local Windows UI tests lack Playwright; the initial
+local run was stopped, and Linux is the verification environment for this change.
+Private diagnostics contain no Git fixtures or business dumps.
+
+Deployed `20261111-native-open-cleanup`. Initial automatic recovery still hit
+provider navigation timeouts and did not dispatch posting. A later read-only native
+check opened the current draft and verified its exact reference in 36.6 seconds.
+A second check exercised a dropped-session reconnect, then verified the reference
+and visible FormPost/FormPostAndClose controls in 45.2 seconds. No financial button
+was clicked in these checks. Chromium contexts closed afterwards (service has no
+retained browser tasks). FirstBit session availability remains intermittent;
+cleanup and bounded navigation recovery do not guarantee provider availability.
+Per the user's latest instruction, no further PDF generation/delivery test or
+manual financial continuation was run; existing drafts await the user's retry.
+
 ## 2026-11-11 catalogue search and frequent services
 
 Staged Linux release `20261111-catalog-search`: full `python -m pytest -q --tb=no`

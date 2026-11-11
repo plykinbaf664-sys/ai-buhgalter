@@ -256,9 +256,39 @@ def test_pre_document_reference_mismatch_never_retries():
             attempts.append('open')
             raise BackendFailure('firstbit_ui_reference_mismatch')
         ui._open_once=once
+        closed=[]
+        async def close():closed.append(True)
+        ui.aclose=close
         with pytest.raises(BackendFailure,match='firstbit_ui_reference_mismatch'):
             await ui._open_document('TaxInvoice',UUID(int=1),'SYNTHETIC')
         assert attempts==['open']
+        assert closed==[True]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('cancelled', [False, True])
+def test_failed_or_cancelled_native_open_always_closes_last_context(cancelled):
+    import asyncio
+    pytest.importorskip('playwright.async_api')
+    async def scenario():
+        ui=FirstBitUI.__new__(FirstBitUI)
+        ui._session_failed=False;ui._context=None;ui._verified_document=None
+        contexts=[];closed=[];entered=asyncio.Event()
+        async def once(*args):
+            context=object();contexts.append(context);ui._context=context
+            entered.set()
+            if cancelled:await asyncio.Event().wait()
+            raise BackendFailure('firstbit_ui_session_unavailable')
+        async def close():
+            if ui._context is not None:closed.append(ui._context)
+            ui._context=None
+        ui._open_once=once;ui.aclose=close
+        task=asyncio.create_task(ui._open_document('InventoryExpense',UUID(int=1),'SYNTHETIC'))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        if cancelled:task.cancel()
+        with pytest.raises(asyncio.CancelledError if cancelled else BackendFailure):await task
+        assert ui._context is None and contexts==closed
+        assert len(contexts)==(1 if cancelled else 2)
     asyncio.run(scenario())
 
 

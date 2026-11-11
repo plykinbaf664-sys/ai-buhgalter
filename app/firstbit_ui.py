@@ -180,6 +180,10 @@ class FirstBitUI:
         # Startup/home-page forms are disabled in the launch URL below. Wait
         # for the exact document form rather than acting on the shell early.
         for _ in range(180):
+            # Session loss can arrive as a failed login response after a valid
+            # login. Reopen navigation rather than waiting for the outer timeout.
+            if self._session_failed:
+                raise BackendFailure('firstbit_ui_session_unavailable')
             if self._login_rejected.is_set():
                 raise BackendFailure('firstbit_ui_login_rejected')
             if await ready.count():
@@ -188,6 +192,16 @@ class FirstBitUI:
         raise BackendFailure('firstbit_ui_login_timeout')
 
     async def _open_document(self,kind,reference,number):
+        try:
+            return await self._open_document_with_retry(kind,reference,number)
+        except BaseException:
+            # Opening occurs before the financial action's try/finally. Final
+            # navigation failures AND service timeout cancellation must release
+            # Chromium instead of retaining a reconnecting, invalid session.
+            await self.aclose()
+            raise
+
+    async def _open_document_with_retry(self,kind,reference,number):
         # Only navigation/read preparation can reconnect. Actual financial
         # clicks below are one-shot and never covered by this retry.
         from playwright.async_api import TimeoutError as BrowserTimeout
