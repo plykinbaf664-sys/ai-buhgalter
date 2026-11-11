@@ -1,5 +1,35 @@
 # Verification guide
 
+## 2026-11-11 native action timeout separated from reads
+
+Latest fresh operation already had a posted Invoice with required analytics.
+Tax generation stopped at 90 seconds before any generate_tax dispatch claim.
+Native navigation/reconnect plus preflight/action waits legitimately exceed the
+old shared 90-second service budget. Firstbit_write now has a separate 300-second
+budget for post/generate/tax-post; API resolve/read/create retain 90 seconds and
+PDF retains 300. Inner transport bounds and mutation dispatch claims are unchanged.
+
+Linux production-adapter suite: 18 passed. New regression delays all three native
+actions beyond the read timeout, verifies completion with the dedicated native
+budget, and confirms that repeat execution creates no duplicate documents.
+The real pending operation is resumed by its existing frozen ID and journal;
+there is no new Invoice or accounting revision for this correction.
+Real continuation posted the linked TaxInvoice and cached its verified native PDF
+at 2026-11-11 10:42 UTC. Telegram upload then lost acknowledgement at the separate
+10-second client timeout, leaving delivery=sending. No automatic resend occurred;
+the user was asked whether it arrived. Document upload now has HTTP timeout 120s
+(connect 10s), overall deadline 150s, independently of short text requests.
+Two synthetic upload tests verify the per-request timeout and single attempt after
+an uncertain response. No financial mutation is needed to resend the cached PDF.
+The user explicitly confirmed receipt of this PDF. A private immutable human
+acknowledgement was recorded and the existing sending delivery transitioned to
+delivered; no resend or financial call was performed for this acknowledgement.
+Final state: same Invoice posted, linked TaxInvoice posted, verified PDF cached
+(151185 bytes), delivered confirmed by user. This is a human receipt confirmation,
+not a recovered Telegram API acknowledgement. Release `20261111-native-budget`
+deployed and local/public health OK; startup replay suppressed for rollout, then
+runtime override removed without another restart. Original operation preserved.
+
 ## 2026-11-11 required service-sale analytics
 
 Native posting returned HTTP 200 with explicit validation messages: Expense Item

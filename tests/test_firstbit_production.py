@@ -66,6 +66,29 @@ def backend(fixture,path,ui):
         schema_sha256=full_execution_schema(fixture.metadata).sha256,ui=ui,transport=httpx.MockTransport(fixture.respond))
 
 
+def test_native_actions_can_outlast_read_timeout_without_duplicate_mutations(tmp_path):
+    class SlowUI(SyntheticNativeUI):
+        async def post_document(self,*args,**kwargs):
+            await asyncio.sleep(.15)
+            await super().post_document(*args,**kwargs)
+        async def generate_tax_invoice(self,*args,**kwargs):
+            await asyncio.sleep(.15)
+            await super().generate_tax_invoice(*args,**kwargs)
+    fixture=TaxFixture();ui=SlowUI(fixture,auto_posted=False)
+    async def scenario():
+        provider=backend(fixture,tmp_path/'private/operations.sqlite',ui)
+        prepared=await prepare(provider);ui.prepared=prepared
+        workflow=InvoiceService(provider,timeout=.1,native_timeout=1,pdf_timeout=1,
+            journal=provider.journal,allow_real_writes=True)
+        result=await workflow.execute(prepared,'native-budget',123)
+        assert result.invoice.posted and result.tax_invoice.posted and result.pdf
+        assert fixture.posts==ui.posts==ui.generates==ui.tax_posts==1
+        assert await workflow.execute(prepared,'repeat',123)==result
+        assert fixture.posts==ui.posts==ui.generates==ui.tax_posts==1
+        await provider.aclose()
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('auto_posted',[True,False])
 def test_complete_production_adapter_contract_and_restart_reuses_both_documents(tmp_path,auto_posted):
     fixture=TaxFixture();ui=SyntheticNativeUI(fixture,auto_posted=auto_posted);path=tmp_path/'private/operations.sqlite'

@@ -77,6 +77,7 @@ class Telegram:
             data=DocumentRequest(chat_id=str(chat_id), caption=("TEST / MOCK: тестовый счёт с вымышленными данными. Не для оплаты."
                 if is_mock else "Tax Invoice из 1С.")).model_dump(),
             files={"document": ("test-invoice.pdf" if is_mock else "Tax Invoice.pdf", pdf, "application/pdf")},
+            timeout=httpx.Timeout(120, connect=10), deadline=150,
         )
 
     async def download_voice(self, voice: Voice) -> AudioFile:

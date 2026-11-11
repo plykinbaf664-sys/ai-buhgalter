@@ -57,11 +57,13 @@ def safe_backend_error(exc: Exception) -> str:
 
 class InvoiceService:
     def __init__(self, onec: OneC, timeout: float = 5, *, allow_real_writes: bool = False,
-                 journal: OperationJournal | None = None, pdf_timeout: float | None = None):
+                 journal: OperationJournal | None = None, pdf_timeout: float | None = None,
+                 native_timeout: float | None = None):
         if type(allow_real_writes) is not bool:
             raise ValueError("Write permission must be explicit boolean")
         self.onec, self.timeout = onec, timeout
         self.pdf_timeout = timeout if pdf_timeout is None else pdf_timeout
+        self.native_timeout = timeout if native_timeout is None else native_timeout
         self.allow_real_writes = allow_real_writes
         self.journal = journal
 
@@ -384,7 +386,7 @@ class InvoiceService:
                 event(request_id=request_id, user_id=user_id, stage=stage, status='started',
                       operation_id=operation_id, document_id=source.document_id)
                 reference = TaxInvoiceReference.model_validate(await asyncio.wait_for(
-                    self.onec.ensure_tax_invoice(prepared.basis, source, operation_id), self.timeout))
+                    self.onec.ensure_tax_invoice(prepared.basis, source, operation_id), self.native_timeout))
                 if reference.source_document_id != source.document_id:
                     raise InvoiceConflict()
                 self.journal.record_tax_reference(operation_id, reference)
@@ -402,7 +404,7 @@ class InvoiceService:
                 event(request_id=request_id, user_id=user_id, stage=stage, status='started',
                       operation_id=operation_id, document_id=tax.document_id)
                 reference = TaxInvoiceReference.model_validate(await asyncio.wait_for(
-                    self.onec.ensure_tax_posted(prepared.basis, tax, operation_id), self.timeout))
+                    self.onec.ensure_tax_posted(prepared.basis, tax, operation_id), self.native_timeout))
                 if reference.document_id != tax.document_id or reference.source_document_id != source.document_id:
                     raise InvoiceConflict()
                 state = await self._read_tax_state(prepared, source)
@@ -513,7 +515,7 @@ class InvoiceService:
                 event(request_id=request_id, user_id=user_id, stage=stage, status="started",
                       operation_id=operation_id, document_id=document_id)
                 posted = self._check_invoice(await asyncio.wait_for(
-                    self.onec.ensure_posted(prepared.basis, invoice, operation_id), self.timeout), prepared)
+                    self.onec.ensure_posted(prepared.basis, invoice, operation_id), self.native_timeout), prepared)
                 if not posted.posted or posted.document_id != document_id:
                     raise ValueError("Invalid posting result")
                 invoice, known_state = posted, "posted"
