@@ -26,6 +26,7 @@ class Settings(StrictModel):
     mode: Literal["mock", "firstbit_readonly", "firstbit_write"] = "mock"
     onec_write_enabled: bool = False
     firstbit_native_ui_enabled: bool = False
+    resume_confirmed_on_start: bool = True
     # One-shot failures for manual recovery checks. Safe only for the in-memory fake.
     fake_onec_fault: Literal["disabled", "create_lost_response", "post_lost_response"] = "disabled"
     ai_mode: Literal["disabled", "openai"] = "disabled"
@@ -87,6 +88,7 @@ class Settings(StrictModel):
             mode=os.environ.get("APP_MODE", "mock"),
             onec_write_enabled=_strict_bool(os.environ.get("ONEC_WRITE_ENABLED", "false")),
             firstbit_native_ui_enabled=_strict_bool(os.environ.get("FIRSTBIT_NATIVE_UI_ENABLED", "false")),
+            resume_confirmed_on_start=_strict_bool(os.environ.get("INVOICE_RESUME_ON_START", "true")),
             fake_onec_fault=os.environ.get("FAKE_ONEC_FAULT", "disabled"),
             ai_mode=os.environ.get("AI_MODE", "disabled"),
             openai_api_key=os.environ.get("OPENAI_API_KEY") or None,

@@ -118,7 +118,7 @@ def create_app(settings: Settings | None = None, *, backend: OneC | None = None,
                 app.state.bot = Bot(service, telegram, interpreter, speech,
                                     defer_financial=settings.mode == 'firstbit_write' and owned_backend is not None)
                 recovery_task = (asyncio.create_task(app.state.bot.resume_pending())
-                                 if app.state.bot.defer_financial else None)
+                                 if app.state.bot.defer_financial and settings.resume_confirmed_on_start else None)
                 schema_task = None
                 if settings.firstbit_native_ui_enabled and owned_backend is not None:
                     from app.schema_monitor import monitor_schema

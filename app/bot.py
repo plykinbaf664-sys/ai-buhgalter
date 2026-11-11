@@ -1461,7 +1461,7 @@ class Bot:
                         'tax_generate', 'tax_post', 'tax_refresh'}:
                     receipt.response_text = ("Автоматически завершить операцию пока не удалось. "
                         "Состояние сохранено; бухгалтерские действия не повторялись вслепую. "
-                        "Новый счёт можно сформировать отдельно.")
+                        "Команда /retry проверит состояние и продолжит этот же счёт.")
                 else:
                     receipt.response_text = failure_text(exc)
         except DeliveryFailure:

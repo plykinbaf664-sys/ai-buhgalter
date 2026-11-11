@@ -1,5 +1,28 @@
 # Verification guide
 
+## 2026-11-11 controller posting transport
+
+Live dispatch probes identified the missing protocol: current Invoice forms send
+root.prm.name=controller::write, WriteMode=Posting through /e1cib/logForm, following
+form::forceLockProperties. The previous root.name FormPost recognizer missed the
+actual command and response. The new parser decodes complete root-member prefixes
+without evaluating/replacing later 1C undefined values. Only exact Posting mode
+maps to posting; other controller writes are blocked before dispatch. logForm now
+participates in command tracking and the existing pre-dispatch guard.
+
+Focused Linux UI tests: 10 passed (legacy/controller dispatch, session rejection,
+mode/spoof checks, cancellation cleanup). No PDF tests were run for this change.
+Real guarded check reached before_send exactly once on the existing Invoice and
+aborted there: LIVE_CONTROLLER_POST_GUARD_OK, financial_dispatch=false, PDF=false.
+No journal claim or financial state was changed by that diagnostic.
+INVOICE_RESUME_ON_START defaults true; a temporary runtime override disables only
+startup recovery for this deployment, respecting the user's manual PDF test.
+The failure message now directs /retry to the same operation instead of suggesting
+creation of another invoice. Actual financial completion remains a user test.
+Release `20261111-controller-post` is active; local/public health OK, two service
+tasks and no automatic completion started after restart. Temporary runtime override
+was removed without another restart; journal and protected runtime ENV preserved.
+
 ## 2026-11-11 native document-opening cleanup
 
 The latest confirmed operation had one matching Invoice draft, a create dispatch

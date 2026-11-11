@@ -135,7 +135,7 @@ def test_native_session_rejection_requires_platform_exception_not_provider_text(
     assert not native_session_rejected(b'not JSON')
 
 
-@pytest.mark.parametrize('method,status', [('FormPost',200),('UnexpectedMutation',200),('FormPost',500)])
+@pytest.mark.parametrize('method,status', [('FormPost',200),('UnexpectedMutation',200),('FormPost',500),('ControllerPost',200),('ControllerPost',500)])
 def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejection(method,status,tmp_path):
     import asyncio
     import json
@@ -150,8 +150,11 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
             method='POST'
             url='https://synthetic.invalid/e1cib/forms/call'
         Request.post_data=json.dumps({'root':{'name':method}})
+        if method=='ControllerPost':
+            Request.url='https://synthetic.invalid/e1cib/logForm'
+            Request.post_data='{"root":{"id":"synthetic","prm":{"name":"controller::write","param":[{"Property":[{"name":"WriteMode","Value":"Posting"}]}]},"later":undefined}}'
         from app.firstbit_ui import native_method_name
-        assert native_method_name(Request.post_data)==method
+        assert native_method_name(Request.post_data)==('FormPost' if method=='ControllerPost' else method)
         class Response:
             request=Request()
             def __init__(self):self.status=status
@@ -174,7 +177,7 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
             async def wait_for(self,**kwargs):pass
             async def click(self):
                 events.append('click')
-                if method=='FormPost':
+                if method in ('FormPost','ControllerPost'):
                     await page.handler(ReadRoute())
                 await page.handler(Route())
         class Page:
@@ -190,13 +193,13 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
         ui.aclose=close;ui._open_document=open_doc;ui._assert_reference=validate
         ui._wait_commands=validate
         ui.root=tmp_path
-        if method=='FormPost' and status==200:
+        if method in ('FormPost','ControllerPost') and status==200:
             await ui.post_document('InventoryExpense',UUID(int=1),'SYNTHETIC',validate,
                                    before_send=claim,on_rejected=rejected)
             assert events.index('validate')<events.index('open')<events.index('claim')<events.index('dispatch')
             assert events.index('read-preflight')<events.index('claim')
             assert 'rejected' not in events
-        elif method=='FormPost':
+        elif method in ('FormPost','ControllerPost'):
             with pytest.raises(BackendFailure):
                 await ui.post_document('InventoryExpense',UUID(int=1),'SYNTHETIC',validate,
                                        before_send=claim,on_rejected=rejected)
@@ -208,6 +211,15 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
             assert 'claim' not in events and 'dispatch' not in events and 'abort' in events
         assert events[-1]=='close'
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('mode,expected', [('Posting','FormPost'),('Write','controller::write'),('UndoPosting','controller::write')])
+def test_controller_posting_mode_is_exact_and_prefix_decoded(mode,expected):
+    from app.firstbit_ui import native_method_name
+    raw='{"root":{"id":"synthetic","prm":{"name":"controller::write","param":[{"Property":[{"name":"WriteMode","Value":"'+mode+'"}]}]},"later":undefined}}'
+    assert native_method_name(raw)==expected
+    assert native_method_name('{"root":{"nested":'+raw+'}}') is None
+    assert native_method_name(raw.replace('"Value":"'+mode+'"','"Value":"'+mode+'"},{"name":"WriteMode","Value":"Posting"'))=='controller::write'
 
 
 def test_native_print_opens_fresh_session_only_after_live_validation():

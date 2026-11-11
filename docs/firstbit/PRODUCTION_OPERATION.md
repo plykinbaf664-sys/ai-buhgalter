@@ -11,6 +11,12 @@ Write admission still requires an explicitly confirmed reviewed snapshot, dedica
 
 ## Controlled-create admission
 
+Native posting recognizes both root.name FormPost/FormPostAndClose and the current
+controller::write WriteMode=Posting transport on logForm. Both use the same durable
+dispatch claim, response/session rejection checks and OData readback. A posting
+request is never inferred from a Save/UndoPosting controller operation. The native
+preparation forceLockProperties operation does not authorize financial dispatch.
+
 Catalogue wizard requests use `catalog_services_v1`: user price/quantity and a
 verified default 5% VAT profile create new source-less service rows. No matching
 historical service is required. Explicit subsequent line tax edits are supported.

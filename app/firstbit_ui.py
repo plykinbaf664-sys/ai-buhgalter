@@ -32,7 +32,39 @@ def native_method_name(raw: str) -> str | None:
     # 1C's wire format can contain bare undefined in params. Inspect only the
     # fixed method-name prefix; never eval or rewrite arbitrary response data.
     match=re.match(r'\s*\{\s*"root"\s*:\s*\{\s*"name"\s*:\s*"([A-Za-z_][A-Za-z0-9_]*)"',raw.lstrip(chr(65279)))
-    return match.group(1) if match else None
+    if match:
+        return match.group(1)
+    # Newer forms serialize posting as a controller operation on /logForm.
+    # Decode complete root members only: later 1C members may contain undefined.
+    # Never search nested objects for a name or rewrite/eval the wire payload.
+    import json
+    text=raw.lstrip(chr(65279))
+    prefix=re.match(r'\s*\{\s*"root"\s*:\s*\{',text)
+    if prefix is None or len(text)>2_000_000:
+        return None
+    decoder=json.JSONDecoder();position=prefix.end()
+    try:
+        while True:
+            position=re.match(r'\s*',text[position:]).end()+position
+            key,position=decoder.raw_decode(text,position)
+            if not isinstance(key,str):return None
+            position=re.match(r'\s*:\s*',text[position:]).end()+position
+            value,position=decoder.raw_decode(text,position)
+            if key=='generic':
+                name=value.get('name') if isinstance(value,dict) else None
+                return name if isinstance(name,str) else None
+            if key=='prm':
+                if not isinstance(value,dict):return None
+                if value.get('name')!='controller::write':return None
+                params=value.get('param')
+                properties=params[0].get('Property') if isinstance(params,list) and params and isinstance(params[0],dict) else None
+                modes=[p.get('Value') for p in properties if isinstance(p,dict) and p.get('name')=='WriteMode'] if isinstance(properties,list) else []
+                return 'FormPost' if modes==['Posting'] else 'controller::write'
+            separator=re.match(r'\s*,\s*',text[position:])
+            if separator is None:return None
+            position+=separator.end()
+    except (ValueError,TypeError,AttributeError):
+        return None
 
 
 def native_session_rejected(payload: bytes) -> bool:
@@ -102,7 +134,7 @@ class FirstBitUI:
         self._page.set_default_timeout(25000)
         def native_command(request):
             path=urlsplit(request.url).path
-            return any(part in path for part in ('/forms/','/modules/','/cmi/'))
+            return any(part in path for part in ('/forms/','/modules/','/cmi/')) or path.endswith('/logForm')
         def command_started(request):
             if native_command(request):
                 self._busy_commands.add(id(request))
@@ -304,11 +336,11 @@ class FirstBitUI:
                     request=route.request
                     method=native_method_name(request.post_data or '') if request.method=='POST' else None
                     native=urlsplit(request.url).path
-                    if (request.method=='POST' and any(part in native for part in ('/forms/','/modules/','/cmi/'))
+                    if (request.method=='POST' and (any(part in native for part in ('/forms/','/modules/','/cmi/')) or native.endswith('/logForm'))
                             and method not in ('FormPost','FormPostAndClose','ActiveNotifications',
                                                'SessionLockParameters','CanUseSeparatedData',
                                                'EnablePerformanceMeasurements',
-                                               'GetCustomerOrdersStatuses') and not dispatched):
+                                               'GetCustomerOrdersStatuses','form::forceLockProperties') and not dispatched):
                         artifact=self.root/('native-post-unrecognized-'+uuid.uuid4().hex+'.json')
                         artifact.write_text(__import__('json').dumps({'kind':kind,'method':method}))
                         artifact.chmod(0o600)
