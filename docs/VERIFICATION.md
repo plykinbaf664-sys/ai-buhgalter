@@ -1,5 +1,38 @@
 # Verification guide
 
+## 2026-11-11 required service-sale analytics
+
+Native posting returned HTTP 200 with explicit validation messages: Expense Item
+and Income Item are required in the Inventory row. Earlier catalogue creation
+incorrectly filled both with empty references. Fresh GET metadata/catalogue evidence
+identified the predefined SalesRevenue income item and CostSales expense item.
+Catalogue rows now resolve these exact predefined names, require active non-folder
+records, include consumed metadata in the catalogue schema gate, and bind their
+versions/IDs to execution review. Missing analytics block creation instead of
+creating an invoice which cannot post. Added private bounded native-post result
+capture and precise safe error codes for future refusal diagnosis.
+
+Linux catalogue adapter suite: 13 passed, including native synthetic
+Invoice/TaxInvoice/PDF/restart and missing income/expense fail-closed cases.
+Native dispatch regression: five passed. Actual repair preserves the old journal
+and frozen snapshot; the invalid unposted draft was marked for deletion, a fresh
+corrected snapshot has identical customer/services/prices/quantity/VAT/totals.
+Deletion cascaded to a shared payment-terms version; its active flag was restored
+with unchanged Stages and fresh GET verification. No payment terms were invented.
+An intermediate reservation failed before any provider dispatch and remains
+unsubmitted; no duplicate Invoice was created from it. Final replacement uses the
+normal durable create/post/TaxInvoice/PDF/delivery flow.
+Real E2E completed 2026-11-11 10:24 UTC: one corrected Invoice posted, one linked
+TaxInvoice posted, native PDF verified and Telegram delivery acknowledged.
+Durable journal: pdf_ready, source posted=true, tax posted=true, PDF present,
+delivery=delivered. This is actual production/Telegram evidence, not synthetic
+audio or a simulated download. The original invalid draft remains deletion-marked,
+original snapshot/claims preserved; no ledger posting was performed for that draft.
+Release `20261111-sale-analytics` deployed; local/public health OK, service active.
+Final journal audit after restart still confirms posted source, posted tax invoice,
+cached PDF and delivered status. Startup replay was suppressed for the rollout;
+temporary runtime override removed afterwards without a second restart.
+
 ## 2026-11-11 controller posting transport
 
 Live dispatch probes identified the missing protocol: current Invoice forms send

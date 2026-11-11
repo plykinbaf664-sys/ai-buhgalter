@@ -69,6 +69,7 @@ def test_absent_history_service_edit_refresh_create_tax_pdf_restart(tmp_path):
         assert Decimal(str(row['Quantity'])) == 3 and Decimal(str(row['VATAmount'])) == 15
         assert row['ConnectionKey'] == '0'
         assert row['OutputVATGLAccount_GL_Key'] == ref(26)
+        assert row['ExpenseItem_Key'] == ref(29) and row['IncomeItem_Key'] == ref(28)
         assert result.invoice.posted and result.tax_invoice.posted and result.pdf.content.startswith(b'%PDF-')
         await provider.aclose()
         provider = backend(fixture, tmp_path/'private/operations.sqlite', ui)
@@ -78,7 +79,7 @@ def test_absent_history_service_edit_refresh_create_tax_pdf_restart(tmp_path):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('change', ['missing_price', 'missing_quantity', 'missing_accounts', 'ambiguous_accounts', 'schema', 'deleted_item'])
+@pytest.mark.parametrize('change', ['missing_price', 'missing_quantity', 'missing_accounts', 'ambiguous_accounts', 'schema', 'deleted_item', 'missing_income', 'missing_expense'])
 def test_catalog_never_infers_missing_values_or_ignores_accounting_failure(tmp_path, change):
     fixture = fixture_without_history()
     cmd = command()
@@ -95,6 +96,8 @@ def test_catalog_never_infers_missing_values_or_ignores_accounting_failure(tmp_p
         fixture.metadata = fixture.metadata.replace(b'Name="UnitOfMeasure_Key" Type="Edm.Guid"', b'Name="UnitOfMeasure_Key" Type="Edm.String"')
     elif change == 'deleted_item':
         fixture.records['Catalog_Items'][-1]['DeletionMark'] = True
+    elif change in ('missing_income', 'missing_expense'):
+        fixture.records['Catalog_IncomeItems' if change=='missing_income' else 'Catalog_ExpenseItems'] = []
     async def scenario():
         provider = backend(fixture, tmp_path/'private/operations.sqlite', SyntheticNativeUI(fixture))
         try:

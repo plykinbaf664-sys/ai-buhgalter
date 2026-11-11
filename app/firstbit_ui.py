@@ -325,6 +325,16 @@ class FirstBitUI:
                     if (request.method=='POST' and
                             native_method_name(request.post_data or '') in ('FormPost','FormPostAndClose')):
                         response_status=response.status
+                        # Native validation refusals can return HTTP 200. Keep
+                        # bounded private evidence so they are distinguishable
+                        # from transport/session failures without business logs.
+                        try:
+                            payload=await response.body()
+                            if len(payload)<=2_000_000:
+                                artifact=self.root/('native-post-result-'+uuid.uuid4().hex+'.private')
+                                artifact.write_bytes(payload);artifact.chmod(0o600)
+                        except Exception:
+                            pass
                         if response.status>=400:
                             response_rejected=native_session_rejected(await response.body())
                         response_event.set()

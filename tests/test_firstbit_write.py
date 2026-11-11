@@ -52,7 +52,9 @@ def write_metadata():
             groups['Edm.Guid'] += ' CashCurrency_Key'
             groups['Edm.String'] += ' Owner Owner_Type IBAN AccountNo'
             groups['Edm.DateTime'] = 'OpeningDate ClosingDate'
-        if name == 'Catalog_ExpenseItems': groups['Edm.Boolean'] += ' IsFolder'
+        if name in ('Catalog_ExpenseItems', 'Catalog_IncomeItems'):
+            groups['Edm.Boolean'] += ' IsFolder'
+            groups['Edm.String'] += ' PredefinedDataName'
         for kind, fields in groups.items():
             for field in fields.split():
                 SubElement(entity, 'Property', Name=field, Type=kind)
@@ -92,6 +94,9 @@ class WriteFixture(FirstBitFixture):
                 IncomeItem_Key=ref(0),TradeDiscountsGLAccount_GL_Key=ref(0),ConnectionKey=str(row['LineNumber']))
         for name in ('Catalog_BaseUnits','Catalog_PriceKinds','Catalog_IncomeItems','Catalog_BusinessActivities','Catalog_ExpenseItems'):
             self.records[name] = []
+        for name, number, predefined in [('Catalog_IncomeItems', 28, 'SalesRevenue'), ('Catalog_ExpenseItems', 29, 'CostSales')]:
+            self.records[name] = [{'Ref_Key': ref(number), 'DeletionMark': False, 'IsFolder': False,
+                'Description': 'Synthetic '+predefined, 'DataVersion': 'analytic-v1', 'PredefinedDataName': predefined}]
 
         for name, number in [('Catalog_BankAccounts', 21), ('Catalog_SalesPaymentTerms', 22),
                              ('Catalog_SalesPaymentTermsVersions', 23)]:

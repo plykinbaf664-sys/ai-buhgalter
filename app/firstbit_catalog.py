@@ -8,7 +8,7 @@ from xml.etree import ElementTree as ET
 
 from app.domain import (BackendFailure, ExternalModel, InvoiceLine, Label,
                         PreviewTaxRequest, UserProblem)
-from app.firstbit import Item, Page, ZERO
+from app.firstbit import Item, Page, Record, ZERO
 from app.http import bounded_request
 
 
@@ -33,12 +33,25 @@ class ItemAccounts(ExternalModel):
     TradeDiscountsGLAccount_Key: UUID
 
 
+class SaleAnalytic(Record):
+    DataVersion: Label
+    Description: Label
+    IsFolder: bool
+    PredefinedDataName: str
+
+
+SALE_ANALYTICS = {'Catalog_IncomeItems': 'SalesRevenue', 'Catalog_ExpenseItems': 'CostSales'}
+
+
 SCHEMA_FIELDS = {
     'Catalog_Items': {
         **{key: 'Edm.Guid' for key in ('Ref_Key', 'UnitOfMeasure_Key', 'BusinessActivity_Key', 'VATRate_Key')},
         **{key: 'Edm.String' for key in ('Description', 'Code', 'DataVersion', 'ItemType')},
         **{key: 'Edm.Boolean' for key in ('DeletionMark', 'IsFolder', 'Inactive')}},
     REGISTER: {key: 'Edm.String' if key == 'ItemType' else 'Edm.Guid' for key in ItemAccounts.model_fields}}
+SCHEMA_FIELDS.update({entity: {'Ref_Key': 'Edm.Guid', 'DeletionMark': 'Edm.Boolean',
+    'IsFolder': 'Edm.Boolean', 'DataVersion': 'Edm.String', 'Description': 'Edm.String',
+    'PredefinedDataName': 'Edm.String'} for entity in SALE_ANALYTICS})
 
 
 def catalog_schema(raw):
@@ -76,7 +89,8 @@ def catalog_schema(raw):
 
 
 async def rows(adapter, entity, model, predicate, top):
-    if (entity, model) not in (('Catalog_Items', CatalogItem), (REGISTER, ItemAccounts)):
+    if (entity, model) not in (('Catalog_Items', CatalogItem), (REGISTER, ItemAccounts),
+                              *((name, SaleAnalytic) for name in SALE_ANALYTICS)):
         raise BackendFailure('firstbit_path')
     params = {'$format': 'json', '$select': ','.join(model.model_fields), '$filter': predicate, '$top': str(top)}
     raw = await bounded_request(adapter._client, 'GET', adapter.settings.base_url + entity + '?' +
@@ -153,6 +167,15 @@ async def accounting_rows(adapter, preview, primary):
     schema = catalog_schema(await adapter._get('$metadata', metadata=True))
     records = await rows(adapter, REGISTER, ItemAccounts, "ItemType eq 'Service'", 500)
     evidence, result = [schema], []
+    analytics = {}
+    for entity, name in SALE_ANALYTICS.items():
+        found = await rows(adapter, entity, SaleAnalytic,
+            f"PredefinedDataName eq '{name}' and DeletionMark eq false and IsFolder eq false", 2)
+        if (len(found) != 1 or found[0].PredefinedDataName != name
+                or found[0].DeletionMark or found[0].IsFolder):
+            raise UserProblem('В 1С не подтверждены обязательные аналитики продаж услуг. Создание заблокировано.')
+        analytics[entity] = found[0].Ref_Key
+        evidence.append(found[0].model_dump_json())
     for line in preview.lines:
         item = await item_record(adapter, line.service_id)
         account = select_accounts(records, primary.Entity_Key, item.Ref_Key)
@@ -165,7 +188,7 @@ async def accounting_rows(adapter, preview, primary):
             **{key.replace('_Key', '_GL_Key'): getattr(account, key) for key in
                ('GLAccount_Key', 'SalesRevenueGLAccount_Key', 'OutputVATGLAccount_Key', 'TradeDiscountsGLAccount_Key')},
             'BusinessActivity_Key': item.BusinessActivity_Key, 'BaseUnit_Key': primary.BaseUnit_Key,
-            'ExpenseItem_Key': ZERO, 'IncomeItem_Key': ZERO,
+            'ExpenseItem_Key': analytics['Catalog_ExpenseItems'], 'IncomeItem_Key': analytics['Catalog_IncomeItems'],
             'UnitOfMeasure': item.UnitOfMeasure_Key, 'UnitOfMeasure_Type': 'StandardODATA.Catalog_UOMClassifier',
             'ConnectionKey': 0})
     return result, evidence

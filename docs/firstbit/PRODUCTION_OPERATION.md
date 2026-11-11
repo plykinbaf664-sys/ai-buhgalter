@@ -21,8 +21,12 @@ Catalogue wizard requests use `catalog_services_v1`: user price/quantity and a
 verified default 5% VAT profile create new source-less service rows. No matching
 historical service is required. Explicit subsequent line tax edits are supported.
 Current Catalog_Items supplies UOM/business activity; ItemsGLAccounts supplies GL
-accounts using unambiguous entity/item specificity. Optional income/expense and
-connection references start empty; BaseUnit follows the validated header context.
+accounts using unambiguous entity/item specificity. SaleToCustomer service rows
+require the active non-folder predefined IncomeItems.SalesRevenue and
+ExpenseItems.CostSales entries; these are resolved by PredefinedDataName, schema
+checked and bound into review/evidence before creation. Missing or ambiguous
+analytics block creation. Connection references start empty; BaseUnit follows
+the validated header context.
 Customer/contract/issuer/bank/payment/header configuration still uses a validated
 prior company document, independently of which services it contained. New rows
 are net-priced and PriceDate is the invoice date. Catalogue schema/configuration
