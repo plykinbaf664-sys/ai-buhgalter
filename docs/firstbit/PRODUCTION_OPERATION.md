@@ -16,6 +16,12 @@ controller::write WriteMode=Posting transport on logForm. Both use the same dura
 dispatch claim, response/session rejection checks and OData readback. A posting
 request is never inferred from a Save/UndoPosting controller operation. The native
 preparation forceLockProperties operation does not authorize financial dispatch.
+The exact platform lost-form envelope (reason -5 on logForm, data/core Exception,
+Custom object is lost on server) is handled through the same pre-application
+rejection path as a lost session: preserve intent/rejection marker, reopen the
+form, refresh schema/supplier/document and claim only at actual dispatch. Arbitrary
+error text, HTTP 200 business validation and unknown responses never release a
+mutation claim. Private response receipts bind document reference/status/body hash.
 
 Catalogue wizard requests use `catalog_services_v1`: user price/quantity and a
 verified default 5% VAT profile create new source-less service rows. No matching

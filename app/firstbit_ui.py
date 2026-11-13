@@ -72,6 +72,16 @@ def native_session_rejected(payload: bytes) -> bool:
     import json
     try:
         node = json.loads(payload).get('exception')
+        if (isinstance(node, dict) and node.get('reason') == -5
+                and node.get('descr') == 'Unrecoverable error\nError executing the query POST to resource /e1cib/logForm:'
+                and node.get('#inner') == '{http://v8.1c.ru/8.1/data/core}Exception'
+                and isinstance(node.get('inner'), dict)
+                and node['inner'].get('descr') == 'Custom object is lost on server.'
+                and 'inner' not in node['inner'] and '#inner' not in node['inner']):
+            # The platform cannot dispatch a form command when its server object
+            # does not exist. This exact envelope is a pre-application rejection,
+            # not an inferred failure from an arbitrary server message.
+            return True
         if not isinstance(node, dict) or not node.get('descr', '').startswith('Session error'):
             return False
         for _ in range(6):
@@ -333,6 +343,13 @@ class FirstBitUI:
                             if len(payload)<=2_000_000:
                                 artifact=self.root/('native-post-result-'+uuid.uuid4().hex+'.private')
                                 artifact.write_bytes(payload);artifact.chmod(0o600)
+                                import hashlib, json, os
+                                receipt=artifact.with_suffix('.receipt-private')
+                                receipt.write_text(json.dumps({'kind':kind,'reference':str(reference),
+                                    'http_status':response.status,
+                                    'sha256':hashlib.sha256(payload).hexdigest()}))
+                                receipt.chmod(0o600)
+                                with receipt.open('rb') as stream:os.fsync(stream.fileno())
                         except Exception:
                             pass
                         if response.status>=400:

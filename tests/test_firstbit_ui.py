@@ -135,8 +135,23 @@ def test_native_session_rejection_requires_platform_exception_not_provider_text(
     assert not native_session_rejected(b'not JSON')
 
 
-@pytest.mark.parametrize('method,status', [('FormPost',200),('UnexpectedMutation',200),('FormPost',500),('ControllerPost',200),('ControllerPost',500)])
-def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejection(method,status,tmp_path):
+@pytest.mark.parametrize('change', [None, 'reason', 'outer', 'inner_type', 'message', 'nested_business_error'])
+def test_lost_form_context_requires_exact_platform_rejection(change):
+    import json
+    from app.firstbit_ui import native_session_rejected
+    node={'reason':-5,'descr':'Unrecoverable error\nError executing the query POST to resource /e1cib/logForm:',
+        '#inner':'{http://v8.1c.ru/8.1/data/core}Exception',
+        'inner':{'descr':'Custom object is lost on server.'}}
+    if change=='reason':node['reason']=0
+    elif change=='outer':node['descr']='Business posting failed'
+    elif change=='inner_type':node['#inner']='BusinessException'
+    elif change=='message':node['inner']['descr']='Custom object is lost on server. Business transaction may have executed.'
+    elif change=='nested_business_error':node['inner']['inner']={'descr':'Posting result unknown'}
+    assert native_session_rejected(json.dumps({'exception':node}).encode()) is (change is None)
+
+
+@pytest.mark.parametrize('method,status,lost_form', [('FormPost',200,False),('UnexpectedMutation',200,False),('FormPost',500,False),('ControllerPost',200,False),('ControllerPost',500,False),('ControllerPost',500,True)])
+def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejection(method,status,lost_form,tmp_path):
     import asyncio
     import json
     async def scenario():
@@ -146,6 +161,11 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
         rejection={'exception':{'descr':'Session error','#inner':
             '{http://v8.1c.ru/8.2/managed-application/seancecontextexception}SeanceContextException',
             'inner':{'reason':1,'descr':'Session is not available or has been dropped'}}}
+        if lost_form:
+            rejection={'exception':{'reason':-5,
+                'descr':'Unrecoverable error\nError executing the query POST to resource /e1cib/logForm:',
+                '#inner':'{http://v8.1c.ru/8.1/data/core}Exception',
+                'inner':{'descr':'Custom object is lost on server.'}}}
         class Request:
             method='POST'
             url='https://synthetic.invalid/e1cib/forms/call'

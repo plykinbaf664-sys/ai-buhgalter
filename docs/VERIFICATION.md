@@ -1,5 +1,33 @@
 # Verification guide
 
+## 2026-11-13 lost server-side form object during posting
+
+Latest native posting received the structured platform failure: reason -5,
+Unrecoverable error on POST /e1cib/logForm, inner data/core Exception with exact
+description Custom object is lost on server. Existing SeanceContextException-only
+recognition retained the dispatch claim and blocked a definitively rejected form
+command. Recognition now admits only this exact additional envelope; business
+messages, unknown nested failures, altered reasons and transport loss remain
+uncertain. The existing rejection transaction/fresh-source checks handle retry;
+no payload, accounting or operation identity changes. Private native post receipts
+now bind document type/reference, HTTP status and body hash to response evidence.
+
+Linux UI/production regression: 56 passed, including exact-envelope negatives
+and controller dispatch/rejection handling. The existing legacy claim was reconciled
+using the persisted rejection body, singleton UI event timeline and unchanged live
+draft/frozen payload; a private fsynced evidence receipt records this action. The
+existing rejection method was used, with no direct journal SQL or new Invoice.
+
+Real completion 2026-11-13 09:11 UTC: same Invoice posted, linked TaxInvoice posted,
+native PDF verified, Telegram API delivery acknowledged. Final journal pdf_ready,
+source/tax posted=true, PDF present, delivery=delivered. This proves this operation
+through actual delivery; it is not a claim that arbitrary FirstBit outages cannot
+occur. No customer/production identifiers or raw response fixtures are in Git.
+Release `20261113-form-context` active; local/public health OK, two service tasks.
+Post-restart journal audit still confirms delivered completion. Startup replay was
+suppressed for rollout, then temporary override removed without another restart.
+Environment and financial journal were preserved.
+
 ## 2026-11-13 builder retry and native GUID ordering
 
 Real GET-only reproduction: eight valid posted invoices in the correct company,
