@@ -540,17 +540,18 @@ class FirstBit:
             raise UserProblem("Для выбранной компании и договора нет проведённых счетов до указанной даты. "
                               "Историческая цена и состав услуг не подтверждены; preview заблокирован.")
         last = None
-        last_ref = None
+        seen = set()
         for invoice in rows:
             if (not invoice.Posted or invoice.DeletionMark or invoice.Company_Key != company.Ref_Key
                     or invoice.Contract_Key != contract.Ref_Key or invoice.Date.date() >= cutoff
                     or lower is not None and invoice.Date.date() < lower
-                    or last is not None and invoice.Date > last
-                    or last is not None and invoice.Date == last and str(invoice.Ref_Key) >= last_ref):
+                    or last is not None and invoice.Date > last or invoice.Ref_Key in seen):
                 raise BackendFailure("firstbit_history_scope")
             last = invoice.Date
-            last_ref = str(invoice.Ref_Key)
-        return rows
+            seen.add(invoice.Ref_Key)
+        # Native GUID ordering is provider-specific, not lexical UUID text order.
+        # Validate date/scope first and select ties deterministically locally.
+        return sorted(rows, key=lambda row: (row.Date, str(row.Ref_Key)), reverse=True)
 
     async def _history(self, company, contract, command, item):
         rows = await self._history_rows(company, contract, command)
@@ -561,8 +562,8 @@ class FirstBit:
         if not candidates:
             raise UserProblem("В последних 30 проведённых счетах до выбранной даты нет истории услуги «" + item.Description
                 + "». Нужен подтверждённый источник; цену, количество или налог из другой услуги не подставляем.")
-        # The GET is ordered by Date desc, Ref_Key desc. Both are provider
-        # fields; Ref_Key gives a stable tie break when 1C timestamps coincide.
+        # _history_rows validates provider dates and normalizes equal-date ties
+        # locally; native GUID ordering need not equal UUID text ordering.
         return candidates[0]
 
     async def _line(self, row, item, *, quantity=None, price_includes_tax=False,

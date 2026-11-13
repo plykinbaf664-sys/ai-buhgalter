@@ -189,6 +189,28 @@ def test_newest_matching_history_skips_unrelated_rows(fixture):
         run(fixture, prepare)
 
 
+def test_history_same_date_does_not_assume_lexical_provider_guid_order(fixture):
+    original=fixture.records['Document_InventoryExpense'][0]
+    same_date=copy.deepcopy(original)
+    same_date['Ref_Key']=ref(9)
+    fixture.records['Document_InventoryExpense']=[original,same_date]
+    result=run(fixture,prepare)
+    assert result.preview.historical_proposal.source_id==ref(9)
+
+
+@pytest.mark.parametrize('bad', ['duplicate','date_order','company','contract'])
+def test_history_still_rejects_unsafe_scope_and_order(fixture,bad):
+    original=fixture.records['Document_InventoryExpense'][0]
+    other=copy.deepcopy(original);other['Ref_Key']=ref(9)
+    if bad=='duplicate':other['Ref_Key']=original['Ref_Key']
+    elif bad=='date_order':other['Date']='2026-08-21T00:00:00'
+    elif bad=='company':other['Company_Key']=ref(999)
+    else:other['Contract_Key']=ref(999)
+    fixture.records['Document_InventoryExpense']=[original,other]
+    with pytest.raises((WorkflowFailure,UserProblem)):
+        run(fixture,prepare)
+
+
 @pytest.mark.parametrize("field,value", [("Price", "990.00"), ("VATAmount", "0.00"),
     ("DiscountMarkupAmount", "1"), ("AutomaticDiscountRate", "2"), ("UnitOfMeasure", ref(0)),
     ("UnitOfMeasure_Type", "malicious-url"), ("VATRate_Key", ref(0)), ("Quantity", "NaN")])

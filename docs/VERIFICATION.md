@@ -1,5 +1,36 @@
 # Verification guide
 
+## 2026-11-13 builder retry and native GUID ordering
+
+Real GET-only reproduction: eight valid posted invoices in the correct company,
+descending dates, but one same-date GUID pair differs from lexical UUID ordering.
+The erroneous string-order assertion caused firstbit_history_scope. Scope/status/
+date/uniqueness checks remain; equal-date ties are now sorted deterministically
+locally. The reported two-service preview now prepares with execution review and
+no blocker: net 5800, VAT 290, total 6090 AED. No financial mutation was performed.
+
+Builder slash commands no longer enter service search. `/retry` repeats failed
+preview preparation with the saved rows, while price/quantity prompts retain their
+current step. `/help` preserves input; unknown commands give guidance. Private
+typed checkpoints restore unconfirmed input after restart with new tokens and
+one-hour inactivity expiry; no confirmation is restored. The user's explicitly
+quoted two-service composition was checkpointed for this rollout.
+
+Linux `python -m pytest -q --tb=no`: 895 passed and four unchanged baseline
+failures (two AI confirmation cases, old application smoke, inclusive-price case).
+New tests cover native-order ties, duplicate/wrong-company/contract/date rejection,
+retry after a failed prepare, commands during numeric input, checkpoint owner/
+expiry/corruption and restart without confirmation. Local focused catalogue
+selection: seven passed. Fixture schema was refreshed for the analytics fields
+already consumed by the current adapter. No live create/post/PDF/Telegram E2E is
+claimed for this preview correction; production contact was GET-only.
+Release `20261113-builder-retry` active. Startup logged builder_restore for the
+checkpoint owner; local/public health OK, service active with two tasks. Final
+checkpoint/retry regression: three passed. Previous process shutdown reported an
+already-closed browser context; new startup and checkpoint restore succeeded.
+Startup replay of old confirmed operations was suppressed for the rollout, then
+the temporary override was removed without another restart; ENV/journal preserved.
+
 ## 2026-11-11 native action timeout separated from reads
 
 Latest fresh operation already had a posted Invoice with required analytics.

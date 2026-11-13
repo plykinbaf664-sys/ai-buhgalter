@@ -52,6 +52,8 @@ def tax(text, fragment, row=None):
 @pytest.fixture
 def flow(monkeypatch, request):
     fixture = FirstBitFixture()
+    from test_firstbit_write import write_metadata
+    fixture.metadata = write_metadata()
     from decimal import Decimal
     source = fixture.records["Document_InventoryExpense"][0]
     line_count = getattr(request, "param", 2)
@@ -270,6 +272,36 @@ def test_catalog_builder_pages_include_all_active_services(flow):
     assert builder.page == 1
     callbacks = [button["callback_data"] for row in flow["sent"][-1]["reply_markup"]["inline_keyboard"] for button in row]
     assert any(value.endswith(":item13") for value in callbacks)
+
+
+def test_builder_retry_retries_failed_preview_and_never_searches_commands(flow):
+    from app.domain import WorkflowFailure
+    bot=flow['client'].app.state.bot
+    bot.service.onec.write_capable=True
+    send(flow,'Сформируй счёт для ООО Синтетика за сентябрь 2026')
+    press(flow,flow['sent'][-1]['reply_markup']['inline_keyboard'][0][0]['callback_data'])
+    builder=bot.builders[123]
+    press(flow,f'build:{builder.token}:item0')
+    send(flow,'1400')
+    send(flow,'/retry')
+    assert builder.price.price==1400 and builder.selected is not None and builder.query==''
+    assert 'количество' in flow['sent'][-1]['text']
+    send(flow,'2')
+    original=bot.service.prepare;calls=[]
+    async def unavailable_once(*args,**kwargs):
+        calls.append(1)
+        if len(calls)==1:raise WorkflowFailure('resolve',None)
+        return await original(*args,**kwargs)
+    bot.service.prepare=unavailable_once
+    press(flow,f'build:{builder.token}:done')
+    assert builder.preview_failed and len(builder.rows)==1 and builder.rows[0].quantity==2
+    send(flow,'/unknown')
+    assert builder.query=='' and len(calls)==1
+    send(flow,'/retry')
+    assert len(calls)==2 and 123 not in bot.builders
+    assert prepared(flow).preview.lines[0].price==1400
+    assert prepared(flow).preview.lines[0].quantity==2
+    assert all(call.method=='GET' for call in flow['fixture'].calls)
 
 
 def test_catalog_search_buttons_keep_identity_and_selected_rows(flow):

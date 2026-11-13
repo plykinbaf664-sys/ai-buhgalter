@@ -27,6 +27,7 @@ from app.language import explicit_line_target, normalize_request_text, company_s
 from app.presentation import message_chunks, preview_text
 from app.parser import HELP
 from app.invoice_builder import InvoiceBuilder, InvoiceCatalog, visible_services
+from app.builder_store import BuilderStore
 from app.domain import PreviewLineOverride
 
 
@@ -161,8 +162,8 @@ class Bot:
         self.defer_financial = defer_financial
         self._completion_tasks: dict[str, asyncio.Task] = {}
         self._completion_retry_delay = 30
-        # Unconfirmed conversations remain process-local. An optional private
-        # journal restores only already-confirmed operations and PDF delivery.
+        # Confirmation tokens stay process-local. Catalogue input can checkpoint
+        # beside the private financial journal without granting write permission.
         self.pending: dict[int, Pending] = {}
         self.client_choices: dict[int, PendingClientChoice] = {}
         self.service_choices: dict[int, PendingServiceChoice] = {}
@@ -178,6 +179,19 @@ class Bot:
         self.delivered: dict[DeliveredInvoice, PreparedInvoice] = {}
         self.delivery_attempted: set[DeliveredInvoice] = set()
         self.confirmed_tokens: dict[str, tuple[int, PreparedInvoice]] = {}
+        self.builder_store = (BuilderStore(service.journal.path.parent / 'invoice-builders')
+            if service.journal is not None and service.onec.is_fake is False
+            and getattr(service.onec, 'write_capable', False) is True else None)
+        if self.builder_store is not None:
+            self.builders = self.builder_store.load()
+            for uid, builder in self.builders.items():
+                self.contexts[uid] = DraftContext(draft=InvoiceDraft.from_command(builder.command),
+                    selected_client_id=builder.client_id)
+                event(request_id='startup', user_id=uid, stage='builder_restore', status='success')
+
+    def save_builder(self, uid):
+        if self.builder_store is not None and uid in self.builders:
+            self.builder_store.save(uid, self.builders[uid])
 
     def _queue_completion(self, uid: int, prepared: PreparedInvoice) -> bool:
         operation_id = prepared.operation_id
@@ -869,11 +883,30 @@ class Bot:
         if uid in self.builders:
             if text == "/cancel":
                 self.builders.pop(uid, None)
+                if self.builder_store is not None:
+                    self.builder_store.delete(uid)
                 self.contexts.pop(uid, None)
                 return "Набор счёта отменён."
             if uncertain_voice is not None:
                 raise uncertain_voice
-            return self.builder_value(uid, text)
+            if self.builders[uid].expires_at < time.monotonic():
+                self.builders.pop(uid)
+                if self.builder_store is not None:
+                    self.builder_store.delete(uid)
+                raise UserProblem('Время набора счёта истекло. Пришлите компанию и дату заново.')
+            if text.startswith('/'):
+                if re.fullmatch(r'/retry(?:@[A-Za-z0-9_]+)?', text):
+                    builder = self.builders[uid]
+                    if builder.selected is not None:
+                        return ('Введите цену без НДС выбранной услуги.' if builder.price is None
+                                else 'Введите количество выбранной услуги. Введённая цена сохранена.')
+                    if builder.preview_failed:
+                        return await self.finish_builder(uid, request_id)
+                    return self.builder_menu(uid)
+                if text not in ('/start', '/help'):
+                    raise UserProblem('В меню услуг доступны /retry, /help и /cancel. Название услуги отправьте без /.')
+            else:
+                return self.builder_value(uid, text)
         if previous_choice is not None and not is_voice and re.fullmatch(r"[1-9]|1[0-9]", text):
             # The numeric reply is scoped to this user's current expiring prompt.
             self.client_choices[uid] = previous_choice
@@ -1128,6 +1161,7 @@ class Bot:
         builder = self.builders[uid]
         builder.token = secrets.token_hex(16)
         builder.expires_at = time.monotonic() + 3600
+        self.save_builder(uid)
         indexes = visible_services(builder)
         start = builder.page * 8
         buttons = [[InlineButton(text=builder.catalog.services[i].display_name[:64],
@@ -1174,6 +1208,8 @@ class Bot:
         action = match[2]
         if action == "cancel":
             self.builders.pop(uid)
+            if self.builder_store is not None:
+                self.builder_store.delete(uid)
             self.contexts.pop(uid, None)
             return "Набор счёта отменён."
         if builder.selected is not None:
@@ -1196,7 +1232,14 @@ class Bot:
             if len(builder.rows) >= 20:
                 raise UserProblem("В счёте поддерживается до 20 услуг. Подтвердите текущий состав.")
             builder.selected = index
+            self.save_builder(uid)
             return f"{builder.catalog.services[index].display_name}\nВведите цену за единицу без НДС в {builder.catalog.currency}, например 1500."
+        return await self.finish_builder(uid, request_id)
+
+    async def finish_builder(self, uid: int, request_id: str):
+        builder = self.builders[uid]
+        if builder.expires_at < time.monotonic():
+            raise UserProblem('Время набора счёта истекло. Пришлите компанию и дату заново.')
         if not builder.rows:
             raise UserProblem("Выберите хотя бы одну услугу.")
         command = InvoiceCommand(**{**builder.command.model_dump(), "services": builder.rows,
@@ -1209,14 +1252,20 @@ class Bot:
             result = await self.prepare_command(uid, command, request_id)
         except Exception:
             self.contexts[uid] = previous
+            builder.preview_failed = True
+            self.save_builder(uid)
             raise
         self.builders.pop(uid, None)
+        if self.builder_store is not None:
+            self.builder_store.delete(uid)
         return result
 
     def builder_value(self, uid: int, text: str):
         builder = self.builders[uid]
         if builder.expires_at < time.monotonic():
             self.builders.pop(uid)
+            if self.builder_store is not None:
+                self.builder_store.delete(uid)
             raise UserProblem("Время набора счёта истекло. Пришлите компанию и дату заново.")
         if builder.selected is None:
             query = text.strip()
@@ -1231,6 +1280,7 @@ class Bot:
             if builder.price is None:
                 builder.price = PreviewLineOverride(line_number=len(builder.rows) + 1,
                     price=number, currency=builder.catalog.currency)
+                self.save_builder(uid)
                 return "Введите количество, например 1 или 2,5."
             item = builder.catalog.services[builder.selected]
             row = ServiceSelection(query=item.display_name, quantity=number)
@@ -1266,7 +1316,7 @@ class Bot:
                 raise UserProblem("В 1С нет доступных услуг.")
             self.pending.pop(uid, None)
             self.builders[uid] = InvoiceBuilder(token=secrets.token_hex(16), command=command,
-                catalog=catalog, expires_at=time.monotonic() + 3600)
+                catalog=catalog, expires_at=time.monotonic() + 3600, client_id=selected)
             return self.builder_menu(uid)
         try:
             prepared = await self.service.prepare(command, request_id, uid,

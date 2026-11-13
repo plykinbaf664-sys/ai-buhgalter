@@ -45,6 +45,7 @@ def safe_backend_error(exc: Exception) -> str:
         if re.fullmatch(r"firstbit_(?:schema_mismatch|write_schema_mismatch|create_uncertain|create_readback_mismatch|get_failed(?:_(?:timeout|http_error|http_[1-5][0-9]{2}|response_too_large|invalid_response))?)", code):
             return code
         if code in {'firstbit_ui_session_unavailable', 'firstbit_ui_login_rejected',
+                    'firstbit_history_scope', 'firstbit_catalog_schema_mismatch',
                     'firstbit_post_uncertain', 'firstbit_tax_post_uncertain',
                     'firstbit_ui_post_not_submitted', 'firstbit_ui_post_not_acknowledged',
                     'firstbit_ui_post_unrecognized_command',

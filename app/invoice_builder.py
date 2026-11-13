@@ -25,6 +25,8 @@ class InvoiceBuilder(StrictModel):
     command: InvoiceCommand
     catalog: InvoiceCatalog
     expires_at: float
+    client_id: str | None = None
+    preview_failed: bool = False
     page: int = 0
     view: Literal['home', 'all', 'search'] = 'home'
     query: str = Field(default='', max_length=200)

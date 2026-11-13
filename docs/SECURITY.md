@@ -1,5 +1,13 @@
 # Security Model
 
+Unconfirmed catalogue input checkpoints (`invoice-builders/` beside the operation
+journal) contain user/company/service input in private 0700/0600 storage. Reads
+are typed, size-bounded, owner-filename checked and limited by one-hour inactivity
+expiry. Symlink checkpoints are ignored. Restored buttons get new tokens and
+never restore confirmation; all provider identities/accounting are revalidated
+when preparing the preview. These files never enter AI context or Git. Cancel
+and successful preview delete the checkpoint; the financial journal is separate.
+
 ## Why this document exists
 
 Этот проект работает рядом с production FirstBit ERP / 1C крупной компании. Ошибка здесь может затронуть реальные бухгалтерские документы, клиентов, договоры, реквизиты и финансовые данные.

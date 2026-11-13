@@ -55,4 +55,13 @@ Readonly proposal refresh re-reads basis and compares it. Writable/fake refresh 
 
 Webhook receipts have a hard capacity without eviction; gate contention returns 503. A receipt binds update ID to payload fingerprint, holds pending response/prepared state for delivery retry, and clears temporary payload fields after acknowledged handling. Default duplicate/delivery tracking is process-local; an enabled journal persists confirmed-operation delivery uncertainty as described in PRODUCTION_OPERATION. Exact bounds and verification: [SECURITY](SECURITY.md), [VERIFICATION](VERIFICATION.md).
 
+`app/builder_store.py` checkpoints unconfirmed catalogue input for a real writer
+with a journal, under its private sibling `invoice-builders/` directory. Typed
+checkpoints preserve explicit client, catalogue, rows, prices and input step for
+one hour of inactivity. Each file is private and atomically replaced. Restoring
+uses wall-clock expiry and a fresh menu token; confirmations and webhook receipts
+are never restored by this store. Cancel or successful preview removes the input
+checkpoint. `/retry` in the builder repeats a failed preparation with saved rows;
+it cannot confirm or create a document.
+
 Do not add workers, provider-side transactional uniqueness claims or a new invoice engine based only on old proposed architecture notes. Local confirmed-operation persistence exists; provider-side guarantees and actual real write/PDF verification remain milestones in [PROJECT_CONTEXT](PROJECT_CONTEXT.md).
