@@ -9,11 +9,14 @@ from app.domain import (BackendFailure, BillingBasis, ClientCandidate, ClientCan
                         ResolvedInvoiceCommand, ResolvedService, ResolvedServiceSelection, ResolvedPreviewLineOverride,
                         PreviewLineOrigin,
                         ServiceProblem, ServiceChoiceRequired, InitialQuantityRequired, StaleBasis, StrictModel, UserProblem,
-                        SourceMarkedForDeletion, ReadbackMismatch,
+                        SchemaNotApproved, SourceMarkedForDeletion, ReadbackMismatch,
                         WorkflowFailure, WritesDisabled, TaxInvoice, TaxInvoiceReference, TaxInvoicePdf, TaxOperationState)
 from app.operations import MutationUncertain, OperationJournal
 
 logger = logging.getLogger("invoices")
+FIRSTBIT_SCHEMA_ERRORS = frozenset({"firstbit_schema_mismatch", "firstbit_write_schema_mismatch",
+                                    "firstbit_tax_schema_mismatch", "firstbit_registration_schema_mismatch",
+                                    "firstbit_catalog_schema_mismatch"})
 
 
 class AuditEvent(StrictModel):
@@ -40,12 +43,14 @@ def event(*, request_id: str, user_id: int, stage: str, status: str,
 
 def safe_backend_error(exc: Exception) -> str:
     # Only exact adapter-owned codes. Never log arbitrary exception strings.
+    if isinstance(exc, SchemaNotApproved):
+        return "firstbit_write_schema_mismatch"
     if isinstance(exc, BackendFailure) and len(exc.args) == 1 and isinstance(exc.args[0], str):
         code = exc.args[0]
-        if re.fullmatch(r"firstbit_(?:schema_mismatch|write_schema_mismatch|create_uncertain|create_readback_mismatch|get_failed(?:_(?:timeout|http_error|http_[1-5][0-9]{2}|response_too_large|invalid_response))?)", code):
+        if code in FIRSTBIT_SCHEMA_ERRORS or re.fullmatch(r"firstbit_(?:create_uncertain|create_readback_mismatch|get_failed(?:_(?:timeout|http_error|http_[1-5][0-9]{2}|response_too_large|invalid_response))?)", code):
             return code
         if code in {'firstbit_ui_session_unavailable', 'firstbit_ui_login_rejected',
-                    'firstbit_history_scope', 'firstbit_catalog_schema_mismatch',
+                    'firstbit_history_scope',
                     'firstbit_post_uncertain', 'firstbit_tax_post_uncertain',
                     'firstbit_ui_post_not_submitted', 'firstbit_ui_post_not_acknowledged',
                     'firstbit_ui_post_unrecognized_command',
@@ -284,8 +289,9 @@ class InvoiceService:
             event(request_id=request_id, user_id=user_id, stage="resolve", status="clarification", error=resolution_step)
             raise
         except Exception as exc:
-            event(request_id=request_id, user_id=user_id, stage="resolve", status="error", error=safe_backend_error(exc))
-            raise WorkflowFailure("resolve", None) from None
+            code = safe_backend_error(exc)
+            event(request_id=request_id, user_id=user_id, stage="resolve", status="error", error=code)
+            raise WorkflowFailure("schema" if code in FIRSTBIT_SCHEMA_ERRORS else "resolve", None) from None
 
     async def refresh(self, prepared: PreparedInvoice, request_id: str, user_id: int) -> PreparedInvoice:
         """Before confirming, refresh read-only. Existing/uncertain writes remain frozen."""
@@ -326,9 +332,12 @@ class InvoiceService:
         except (UserProblem, WorkflowFailure):
             raise
         except Exception as exc:
-            event(request_id=request_id, user_id=user_id, stage="refresh", status="error", error=safe_backend_error(exc))
-            raise WorkflowFailure("resolve" if stage == "refresh" else "reconcile", None,
-                                  prepared.operation_id, known_state) from None
+            code = safe_backend_error(exc)
+            event(request_id=request_id, user_id=user_id, stage="refresh", status="error", error=code)
+            failure_stage = "resolve" if stage == "refresh" else "reconcile"
+            if code in FIRSTBIT_SCHEMA_ERRORS:
+                failure_stage = "schema"
+            raise WorkflowFailure(failure_stage, None, prepared.operation_id, known_state) from None
 
     @staticmethod
     def _check_invoice(invoice: Invoice, prepared: PreparedInvoice) -> Invoice:
@@ -448,6 +457,10 @@ class InvoiceService:
             raise
         except MutationUncertain:
             raise WorkflowFailure('tax_reconcile', source.document_id, operation_id, 'unknown') from None
+        except SchemaNotApproved:
+            event(request_id=request_id, user_id=user_id, stage="schema", status="blocked",
+                  operation_id=operation_id, document_id=source.document_id, error="firstbit_write_schema_mismatch")
+            raise WorkflowFailure('schema', source.document_id, operation_id, known_state) from None
         except WritesDisabled:
             raise WorkflowFailure('write_disabled', source.document_id, operation_id, known_state) from None
         except Exception as exc:
@@ -461,9 +474,11 @@ class InvoiceService:
                     # Absence after intent does not prove there is no in-flight generation.
                 except Exception:
                     known_state = 'unknown'
+            code = safe_backend_error(exc)
             event(request_id=request_id, user_id=user_id, stage=stage, status=known_state,
-                  operation_id=operation_id, document_id=source.document_id, error=safe_backend_error(exc))
-            raise WorkflowFailure(stage, source.document_id, operation_id, known_state) from None
+                  operation_id=operation_id, document_id=source.document_id, error=code)
+            failure_stage = "schema" if code in FIRSTBIT_SCHEMA_ERRORS else stage
+            raise WorkflowFailure(failure_stage, source.document_id, operation_id, known_state) from None
 
     async def execute(self, prepared: PreparedInvoice, request_id: str, user_id: int) -> InvoiceResult:
         prepared = PreparedInvoice.model_validate(prepared)
@@ -550,6 +565,10 @@ class InvoiceService:
             # A persisted intent may still be in flight. Even a transient absent
             # remote result does not permit another create/post request.
             raise WorkflowFailure("reconcile", document_id, operation_id, "unknown") from None
+        except SchemaNotApproved:
+            event(request_id=request_id, user_id=user_id, stage="schema", status="blocked",
+                  operation_id=operation_id, document_id=document_id, error="firstbit_write_schema_mismatch")
+            raise WorkflowFailure("schema", document_id, operation_id, known_state) from None
         except WritesDisabled:
             raise WorkflowFailure("write_disabled", document_id, operation_id, known_state) from None
         except Exception as exc:
@@ -570,7 +589,10 @@ class InvoiceService:
                 except Exception as recovery_error:
                     event(request_id=request_id, user_id=user_id, stage="reconcile", status="unknown",
                           operation_id=operation_id, document_id=document_id, error=type(recovery_error).__name__)
+            code = safe_backend_error(exc)
             event(request_id=request_id, user_id=user_id, stage=stage, status=known_state,
-                  operation_id=operation_id, document_id=document_id, error=safe_backend_error(exc))
-            raise WorkflowFailure("stale" if isinstance(exc, StaleBasis) else stage,
-                                  document_id, operation_id, known_state) from None
+                  operation_id=operation_id, document_id=document_id, error=code)
+            failure_stage = "stale" if isinstance(exc, StaleBasis) else stage
+            if code in FIRSTBIT_SCHEMA_ERRORS:
+                failure_stage = "schema"
+            raise WorkflowFailure(failure_stage, document_id, operation_id, known_state) from None

@@ -82,6 +82,8 @@ Fresh GET metadata proves the InventoryExpense entity and a bound side-effecting
 
 `FirstBit.verify_write_schema(expected_sha256)` remains a prospective core check and does not unlock the reader. `FirstBitWrite.execution_schema` additionally pins every consumed reference property and payment-stage/header field, including entity-set bindings. The controlled writer refetches this full contract while building/rechecking admission before mutation. Missing/changed pin blocks. Schema matching is not proof of native filling or financial success. The native fingerprint additionally covers consumed TaxInvoice dates, headers, basis/row schemas, entity binding and supplier VAT-registration interfaces. A 12-hour background check writes private health and emits a safe operator event on failure; every financial action independently checks fresh schema.
 
+Fresh metadata selects the reviewed legacy or current wire layout for each operation. Confirmed snapshots retain the same normalized structural pin, accounting payload hash and journal identity across the supported field renames. A mixed layout or any change outside the reviewed contract blocks admission. A publication with the additional prepayment capability must declare both Boolean flags and the collection row type. The flags must read back as false and the collection must be empty on the source and created Invoice. The current layout also verifies zero retention, catalog display values and the three derived invoice-date amounts on every selected Inventory row. The full alias table and verification boundary are in the [schema compatibility ExecPlan](../../.agent/plans/firstbit-adaptive-schema.md).
+
 GET-only discovery, with private ENV explicitly loaded:
 
 ```text

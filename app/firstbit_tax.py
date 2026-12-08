@@ -12,7 +12,12 @@ from pydantic import Field
 
 from app.domain import BackendFailure, ExternalModel, InvoiceConflict, Money, Quantity, TaxInvoice, TaxOperationState, Label, UserProblem
 from app.firstbit import Page, Record, ZERO
+from app.firstbit_write_schema import (
+    CURRENT_VAT_PRICE_FIELD, INVOICE_VAT_FIELDS, VATPriceField,
+    canonical_property, require_wire_fields, vat_price_field, wire_name,
+)
 from app.http import bounded_request
+from app.validation import validate_json
 
 
 class SupplierVATLink(ExternalModel):
@@ -30,6 +35,7 @@ class SupplierVATRegistration(Record):
 
 VAT_LINK_SET='InformationRegister_EntityRegistrationsWithTaxAuthorityAsVATPayer'
 VAT_REG_SET='Catalog_RegistrationsWithTaxAuthorityAsVATPayer'
+TAX_TRN_FIELDS = {'CompanyTRN': 'Delete_CompanyTRN', 'EntityTRN': 'Delete_EntityTRN'}
 
 
 def registration_schema(raw: bytes) -> str:
@@ -122,7 +128,7 @@ class TaxRow(BasisReference):
     VATAmount: Money
     VATAmountCur: Money
     VATRate_Key: UUID
-    AmountVATIn: bool
+    AmountVATIn: bool = Field(validation_alias=CURRENT_VAT_PRICE_FIELD)
     UnitOfMeasure: UUID
     UnitOfMeasure_Type: Literal['StandardODATA.Catalog_UOMClassifier', 'StandardODATA.Catalog_UOM']
     ExchangeRate: Decimal
@@ -139,12 +145,12 @@ class TaxRecord(TaxHeader):
     DocumentCurrency_Key: UUID
     AccountingCurrency_Key: UUID
     TransactionType: Literal['Sale']
-    CompanyTRN: str = Field(max_length=500)
-    EntityTRN: str = Field(max_length=500)
+    CompanyTRN: str = Field(max_length=500, validation_alias=TAX_TRN_FIELDS['CompanyTRN'])
+    EntityTRN: str = Field(max_length=500, validation_alias=TAX_TRN_FIELDS['EntityTRN'])
     Inventory: tuple[TaxRow, ...] = Field(min_length=1, max_length=200)
 
 
-def tax_schema(raw: bytes) -> str:
+def inspect_tax_schema(raw: bytes) -> tuple[str, VATPriceField]:
     root = ET.fromstring(raw)
     local = lambda n: n.tag.rsplit('}', 1)[-1]
     types = {schema.attrib['Namespace'] + '.' + n.attrib['Name']: n
@@ -156,12 +162,27 @@ def tax_schema(raw: bytes) -> str:
         if len(sets) != 1 or sets[0].attrib['EntityType'] != 'StandardODATA.Document_TaxInvoice':
             raise ValueError()
         critical['entity_set'] = dict(sets[0].attrib)
+        document = types[sets[0].attrib['EntityType']]
+
+        def properties(node):
+            entries = [n for n in node if local(n) == 'Property']
+            result = {n.attrib['Name']: dict(n.attrib) for n in entries}
+            if len(result) != len(entries):
+                raise ValueError()
+            return result
+
+        inventory = properties(document)['Inventory']['Type']
+        if not inventory.startswith('Collection(') or not inventory.endswith(')'):
+            raise ValueError()
+        selected = vat_price_field({name: props['Type'] for name, props in properties(types[inventory[11:-1]]).items()})
+
         def consume(node, model, prefix):
-            props = {n.attrib['Name']: n for n in node if local(n) == 'Property'}
+            props = properties(node)
+            aliases = TAX_TRN_FIELDS if model is TaxRecord else INVOICE_VAT_FIELDS if model is TaxRow else {}
             for name, field in model.model_fields.items():
-                prop = props[name]
+                prop = canonical_property(props, name, aliases, selected)
                 if name in ('Inventory', 'BasisDocuments'):
-                    kind = prop.attrib['Type']
+                    kind = prop['Type']
                     if not kind.startswith('Collection(') or not kind.endswith(')'): raise ValueError()
                     consume(types[kind[11:-1]], TaxRow if name == 'Inventory' else BasisReference, prefix + '.' + name)
                 else:
@@ -172,12 +193,16 @@ def tax_schema(raw: bytes) -> str:
                         else ('Edm.Int64','Edm.Int32') if name == 'LineNumber'
                         else ('Edm.Decimal','Edm.Double') if field.annotation is Decimal
                         else ('Edm.String',))
-                    if prop.attrib['Type'] not in expected: raise ValueError()
-                critical[prefix + '.' + name] = dict(prop.attrib)
-        consume(types[sets[0].attrib['EntityType']], TaxRecord, 'TaxInvoice')
+                    if prop['Type'] not in expected: raise ValueError()
+                critical[prefix + '.' + name] = prop
+        consume(document, TaxRecord, 'TaxInvoice')
     except (KeyError, ValueError):
         raise BackendFailure('firstbit_tax_schema_mismatch') from None
-    return hashlib.sha256(json.dumps(critical, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(critical, sort_keys=True, separators=(',', ':')).encode()).hexdigest(), selected
+
+
+def tax_schema(raw: bytes) -> str:
+    return inspect_tax_schema(raw)[0]
 
 
 def _matches(reference: BasisReference, source_id: UUID) -> bool:
@@ -194,7 +219,7 @@ async def _get(adapter, params):
     return await bounded_request(adapter._client, 'GET', url, limit=2_000_000, deadline=15)
 
 
-async def find_tax_record(adapter, basis, source) -> TaxRecord | None:
+async def find_tax_record(adapter, basis, source, vat_field: VATPriceField) -> TaxRecord | None:
     preview = basis.preview
     history = preview.historical_proposal
     if history is None or not source.posted: raise InvoiceConflict()
@@ -220,9 +245,15 @@ async def find_tax_record(adapter, basis, source) -> TaxRecord | None:
     if len(found)>1: raise InvoiceConflict()
     if not found: return None
     if found[0].DeletionMark: raise InvoiceConflict()
+    selected = (wire_name(key, TAX_TRN_FIELDS, vat_field) for key in TaxRecord.model_fields)
     raw=await _get(adapter,{'$format':'json','$filter':f"Ref_Key eq guid'{found[0].Ref_Key}'",
-        '$select':','.join(TaxRecord.model_fields),'$top':'2'})
-    page=Page[TaxRecord].model_validate_json(raw)
+        '$select':','.join(selected),'$top':'2'})
+    def check_shape(decoded):
+        for document in decoded['value']:
+            require_wire_fields(document, TAX_TRN_FIELDS, vat_field)
+            for row in document['Inventory']:
+                require_wire_fields(row, INVOICE_VAT_FIELDS, vat_field)
+    page=validate_json(Page[TaxRecord],raw,check_shape=check_shape)
     if page.next_link or len(page.value)!=1 or page.value[0].Ref_Key!=found[0].Ref_Key: raise InvoiceConflict()
     record=page.value[0]
     if record.Entity_Key!=UUID(history.entity_id) or record.IssuingDate.date()!=preview.invoice_date:
@@ -265,11 +296,12 @@ def validate_tax_record(record: TaxRecord, basis, source, *, supplier_tax_number
             raise InvoiceConflict()
 
 
-async def read_tax_operation(adapter, basis, source, operation_id) -> TaxOperationState:
-    raw=await adapter._get('$metadata',metadata=True)
-    tax_schema(raw)
-    registration_schema(raw)
-    record=await find_tax_record(adapter,basis,source)
+async def read_tax_operation(adapter, basis, source, operation_id, *, vat_field: VATPriceField | None = None) -> TaxOperationState:
+    if vat_field is None:
+        raw=await adapter._get('$metadata',metadata=True)
+        _,vat_field=inspect_tax_schema(raw)
+        registration_schema(raw)
+    record=await find_tax_record(adapter,basis,source,vat_field)
     if record is None:
         stored=adapter.journal.get(operation_id)
         pending = stored is not None and stored.tax is not None

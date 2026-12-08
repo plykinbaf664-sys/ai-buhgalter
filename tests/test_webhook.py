@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.domain import BackendFailure, WorkflowFailure
 from app.fake_onec import FakeOneC
 from app.main import create_app
 
@@ -117,6 +118,68 @@ def test_unexpected_error_is_logged_without_sensitive_message(harness, monkeypat
     assert "SENSITIVE_UNEXPECTED_PAYLOAD" not in caplog.text
     assert "RuntimeError" in caplog.text
     assert not backend.documents and not calls
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_schema_failure_is_acknowledged_once(harness, monkeypatch, direct):
+    client, backend, calls, _, _ = harness
+
+    async def incompatible_schema(*args):
+        raise BackendFailure("firstbit_schema_mismatch")
+
+    if direct:
+        monkeypatch.setattr(client.app.state.bot, "prepare", incompatible_schema)
+    else:
+        monkeypatch.setattr(backend, "resolve_client", incompatible_schema)
+    update = make_update()
+    assert client.post("/telegram/webhook", json=update).status_code == 200
+    assert client.post("/telegram/webhook", json=update).status_code == 200
+    assert len(calls) == 1
+    response = json.loads(calls[0].content)["text"]
+    assert "формат данных" in response and "/retry" not in response
+    assert not backend.documents
+
+
+@pytest.mark.parametrize("failing_read", [1, 2])
+def test_schema_failure_on_confirmation_keeps_a_distinct_status(harness, monkeypatch, failing_read):
+    client, backend, calls, _, _ = harness
+    assert client.post("/telegram/webhook", json=make_update()).status_code == 200
+    original = backend.read_operation
+    reads = 0
+
+    async def change_schema(*args):
+        nonlocal reads
+        reads += 1
+        if reads >= failing_read:
+            raise BackendFailure("firstbit_write_schema_mismatch")
+        return await original(*args)
+
+    monkeypatch.setattr(backend, "read_operation", change_schema)
+    assert confirm_latest(client, calls).status_code == 200
+    assert confirm_latest(client, calls).status_code == 200
+    assert reads == failing_read
+    assert len(calls) == 2
+    response = json.loads(calls[-1].content)["text"]
+    assert "формат данных" in response and "/retry" not in response
+    assert not backend.documents
+
+
+def test_schema_failure_after_post_does_not_retry_foreground_completion(harness, monkeypatch):
+    client, backend, calls, _, _ = harness
+    assert client.post("/telegram/webhook", json=make_update()).status_code == 200
+    executions = 0
+
+    async def incompatible_schema(prepared, request_id, user_id):
+        nonlocal executions
+        executions += 1
+        raise WorkflowFailure("schema", "synthetic-invoice", prepared.operation_id, "posted")
+
+    monkeypatch.setattr(backend, "requires_tax_invoice", True, raising=False)
+    monkeypatch.setattr(client.app.state.bot.service, "execute", incompatible_schema)
+    assert confirm_latest(client, calls).status_code == 200
+    assert executions == 1
+    text = json.loads(calls[-1].content)["text"]
+    assert "формат данных" in text and "/retry" not in text
 
 
 @pytest.mark.parametrize("case", ["user", "group", "other_chat", "bot", "forward", "sender_chat"])

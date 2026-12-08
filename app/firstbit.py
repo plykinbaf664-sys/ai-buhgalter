@@ -26,6 +26,10 @@ from app.validation import validate_json
 from app.domain import PreviewTaxRequest, tax_matches
 from app.domain import HistoricalSource, ServiceCandidates, ServiceChoiceRequired
 from app.company_names import exact_key, similarity
+from app.firstbit_write_schema import (
+    CURRENT_VAT_PRICE_FIELD, INVOICE_VAT_FIELDS, LEGACY_VAT_PRICE_FIELD, VATPriceField,
+    require_wire_fields, vat_price_field, wire_name,
+)
 
 ZERO = UUID(int=0)
 Ref = Annotated[UUID, Field()]
@@ -190,7 +194,7 @@ class HistoricalInvoice(Record):
     Contract_Key: Ref
     Entity_Key: Ref
     DocumentCurrency_Key: Ref
-    AmountVATIn: bool
+    AmountVATIn: bool = Field(validation_alias=CURRENT_VAT_PRICE_FIELD)
     DocumentAmount: Money
     Inventory: tuple[HistoricalLine, ...] = Field(max_length=200)
 
@@ -255,9 +259,11 @@ class FirstBit:
         except Exception:
             raise BackendFailure("firstbit_get_failed") from None
 
-    async def check_metadata(self):
+    async def check_metadata(self) -> VATPriceField:
         """Fresh, consumed-field/type verification. Never persist/auto-accept a baseline."""
-        raw = await self._get("$metadata", metadata=True)
+        return self._check_metadata(await self._get("$metadata", metadata=True))
+
+    def _check_metadata(self, raw: bytes) -> VATPriceField:
         try:
             if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
                 raise ValueError()
@@ -269,20 +275,29 @@ class FirstBit:
                     namespace = schema.attrib["Namespace"]
                     for child in schema:
                         if child.tag.rsplit("}", 1)[-1] in ("EntityType", "ComplexType"):
-                            types[namespace + "." + child.attrib["Name"]] = {
-                                p.attrib["Name"]: p.attrib["Type"] for p in child
-                                if p.tag.rsplit("}", 1)[-1] == "Property"}
+                            name = namespace + "." + child.attrib["Name"]
+                            properties = [p for p in child if p.tag.rsplit("}", 1)[-1] == "Property"]
+                            props = {p.attrib["Name"]: p.attrib["Type"] for p in properties}
+                            if name in types or len(props) != len(properties):
+                                raise ValueError()
+                            types[name] = props
             for node in root.iter():
                 if node.tag.rsplit("}", 1)[-1] == "EntitySet":
-                    sets[node.attrib["Name"]] = node.attrib["EntityType"]
+                    name = node.attrib["Name"]
+                    if name in sets:
+                        raise ValueError()
+                    sets[name] = node.attrib["EntityType"]
+            selected = vat_price_field(types[sets["Document_InventoryExpense"]])
             for entity_set, model in MODELS.items():
                 props = types[sets[entity_set]]
-                self._check_fields(model, props)
                 if model is HistoricalInvoice:
+                    props = {**props, LEGACY_VAT_PRICE_FIELD: props[selected]}
                     collection = props["Inventory"]
-                    if not collection.startswith("Collection("):
+                    if not collection.startswith("Collection(") or not collection.endswith(")"):
                         raise ValueError()
                     self._check_fields(HistoricalLine, types[collection[11:-1]])
+                self._check_fields(model, props)
+            return selected
         except Exception:
             raise BackendFailure("firstbit_schema_mismatch") from None
 
@@ -306,9 +321,13 @@ class FirstBit:
             if actual != expected and not (annotation is int and actual == "Edm.Int32"):
                 raise ValueError()
 
-    async def _rows(self, entity_set, *, filter, top=2, order=None, skip=None, model=None):
+    async def _rows(self, entity_set, *, filter, top=2, order=None, skip=None, model=None,
+                    vat_field: VATPriceField | None = None):
         model = model or MODELS[entity_set]
-        params = {"$format": "json", "$select": ",".join(fields(model)),
+        if LEGACY_VAT_PRICE_FIELD in model.model_fields and vat_field is None:
+            raise BackendFailure("firstbit_schema_mismatch")
+        selected = (wire_name(name, INVOICE_VAT_FIELDS, vat_field or LEGACY_VAT_PRICE_FIELD) for name in fields(model))
+        params = {"$format": "json", "$select": ",".join(selected),
                   "$filter": filter, "$top": str(top)}
         if order:
             params["$orderby"] = order
@@ -319,6 +338,9 @@ class FirstBit:
             page = validate_json(Page[model], raw)
             # Unknown envelope pagination conventions must not hide ambiguity.
             decoded = json.loads(raw)
+            if vat_field is not None:
+                for row in decoded["value"]:
+                    require_wire_fields(row, INVOICE_VAT_FIELDS, vat_field)
             if page.next_link or any("next" in key.lower() for key in decoded):
                 raise ValueError()
             if len(page.value) > top:
@@ -477,7 +499,7 @@ class FirstBit:
 
     async def invoice_catalog(self, client_id):
         from app.invoice_builder import InvoiceCatalog
-        await self.check_metadata()
+        vat_field = await self.check_metadata()
         company = await self._record("Catalog_Companies", client_id)
         if company.IsFolder or company.Inactive:
             raise UserProblem("Выбранная компания недоступна.")
@@ -497,7 +519,7 @@ class FirstBit:
         try:
             history = await self._rows('Document_InventoryExpense', top=30, order='Date desc,Ref_Key desc',
                 filter=f"Company_Key eq guid'{company.Ref_Key}' and Contract_Key eq guid'{contract.Ref_Key}' "
-                       "and Posted eq true and DeletionMark eq false")
+                       "and Posted eq true and DeletionMark eq false", vat_field=vat_field)
             allowed = {item.service_id for item in services}
             counts = Counter()
             for source in history:
@@ -524,7 +546,7 @@ class FirstBit:
             raise UserProblem("Не удалось однозначно определить активный договор клиента.")
         return rows[0]
 
-    async def _history_rows(self, company, contract, command):
+    async def _history_rows(self, company, contract, command, vat_field: VATPriceField):
         cutoff = command.invoice_date
         lower = None
         if command.previous == "previous_month":
@@ -535,7 +557,8 @@ class FirstBit:
         if lower is not None:
             base_filter += f" and Date ge datetime'{lower.isoformat()}T00:00:00'"
         # Deliberately bounded historical search; no full history dump or arbitrary nextLink.
-        rows = await self._rows("Document_InventoryExpense", filter=base_filter, top=30, order="Date desc,Ref_Key desc")
+        rows = await self._rows("Document_InventoryExpense", filter=base_filter, top=30,
+                                order="Date desc,Ref_Key desc", vat_field=vat_field)
         if not rows:
             raise UserProblem("Для выбранной компании и договора нет проведённых счетов до указанной даты. "
                               "Историческая цена и состав услуг не подтверждены; preview заблокирован.")
@@ -553,8 +576,8 @@ class FirstBit:
         # Validate date/scope first and select ties deterministically locally.
         return sorted(rows, key=lambda row: (row.Date, str(row.Ref_Key)), reverse=True)
 
-    async def _history(self, company, contract, command, item):
-        rows = await self._history_rows(company, contract, command)
+    async def _history(self, company, contract, command, item, vat_field: VATPriceField):
+        rows = await self._history_rows(company, contract, command, vat_field)
         return self._source_for(rows, item)
 
     def _source_for(self, rows, item):
@@ -630,17 +653,17 @@ class FirstBit:
 
     async def resolve_basis(self, command: ResolvedInvoiceCommand) -> BillingBasis:
         command = ResolvedInvoiceCommand.model_validate(command)
-        await self.check_metadata()
+        vat_field = await self.check_metadata()
         company = await self._record("Catalog_Companies", command.client_id)
         if company.IsFolder or company.Inactive:
             raise UserProblem("Компания неактивна или является папкой.")
         contract = await self._contract(company)
         if command.catalog_pricing:
             from app.firstbit_catalog import resolve_catalog_basis
-            return await resolve_catalog_basis(self, command, company, contract)
+            return await resolve_catalog_basis(self, command, company, contract, vat_field)
         default_history = None
         if not command.services:
-            default_history = await self._history_rows(company, contract, command)
+            default_history = await self._history_rows(company, contract, command, vat_field)
             template = default_history[0]
             has_bookkeeping = any(row.Item_Key == self.settings.bookkeeping_item_id
                 for source in default_history for row in source.Inventory)
@@ -649,15 +672,16 @@ class FirstBit:
                 inferred = ResolvedInvoiceCommand(**{**command.model_dump(), "services": tuple(
                     ResolvedServiceSelection(service_id=str(row.Item_Key), quantity=row.Quantity)
                     for row in sorted(template.Inventory, key=lambda row: row.LineNumber))})
-                return await self._resolve_many_basis(inferred, company, contract, history=default_history)
+                return await self._resolve_many_basis(inferred, company, contract, vat_field, history=default_history)
         if any(selection.source_id is not None for selection in command.services):
-            return await self._resolve_selected_lines_basis(command, company, contract)
+            return await self._resolve_selected_lines_basis(command, company, contract, vat_field)
         if command.services and any(s.service_id != str(self.settings.bookkeeping_item_id) for s in command.services):
-            return await self._resolve_many_basis(command, company, contract)
+            return await self._resolve_many_basis(command, company, contract, vat_field)
         item = await self._item()
         if any(s.service_id != str(item.Ref_Key) for s in command.services):
             raise UserProblem("Выбрана неподдерживаемая услуга.")
-        source = self._source_for(default_history, item) if default_history is not None else await self._history(company, contract, command, item)
+        source = (self._source_for(default_history, item) if default_history is not None
+                  else await self._history(company, contract, command, item, vat_field))
         if command.preview_overrides and command.preview_source_id != str(source.Ref_Key):
             raise UserProblem("Исторический образец изменился. Подготовьте новый preview перед ручными правками.")
         if source.DocumentCurrency_Key != contract.AccountsCurrency_Key:
@@ -669,7 +693,7 @@ class FirstBit:
             raise BackendFailure("firstbit_duplicate_line")
         selections = command.services
         if len(selections) > 1 and len(rows) == 1:
-            return await self._resolve_many_basis(command, company, contract)
+            return await self._resolve_many_basis(command, company, contract, vat_field)
         # A single service without a quantity means all historical rows for this service.
         expand = len(selections) == 1 and selections[0].quantity is None
         if selections and not expand and len(selections) != len(rows):
@@ -700,9 +724,9 @@ class FirstBit:
             raise UserProblem("Запрошенный налоговый режим отличается от исторического. Нужна отдельная проверка 1С.")
         return await self._compose_basis(command, company, contract, source, lines)
 
-    async def _resolve_selected_lines_basis(self, command, company, contract):
+    async def _resolve_selected_lines_basis(self, command, company, contract, vat_field: VATPriceField):
         """Re-read retained historical rows by immutable source/line identity."""
-        history = await self._history_rows(company, contract, command)
+        history = await self._history_rows(company, contract, command, vat_field)
         history_by_id = {str(source.Ref_Key): source for source in history}
         items, sources, rows_by_source = {}, {}, {}
         exact_entities = set()
@@ -827,7 +851,7 @@ class FirstBit:
         primary = unique_sources[0]
         return await self._compose_basis(command, company, contract, primary, tuple(lines), sources=tuple(unique_sources))
 
-    async def _resolve_many_basis(self, command, company, contract, *, history=None):
+    async def _resolve_many_basis(self, command, company, contract, vat_field: VATPriceField, *, history=None):
         items = {}
         for selection in command.services:
             if selection.service_id not in items:
@@ -835,7 +859,7 @@ class FirstBit:
                 if item.IsFolder or item.Inactive:
                     raise UserProblem("Услуга неактивна или является папкой.")
                 items[selection.service_id] = item
-        history = await self._history_rows(company, contract, command) if history is None else history
+        history = await self._history_rows(company, contract, command, vat_field) if history is None else history
         latest = {key: self._source_for(history, item) for key, item in items.items()}
         issuers = {source.Entity_Key for source in latest.values()}
         if len(issuers) != 1:
@@ -942,8 +966,9 @@ class FirstBit:
         # Discovery/verification only: does not change preview_only or enable a
         # mutation transport. A future writer must call this before mutation.
         from app.firstbit_write_schema import inspect_write_schema
-        await self.check_metadata()
-        evidence = inspect_write_schema(await self._get("$metadata", metadata=True))
+        raw = await self._get("$metadata", metadata=True)
+        self._check_metadata(raw)
+        evidence = inspect_write_schema(raw)
         return evidence.require_approved(expected_sha256)
 
     async def ensure_draft(self, *args, **kwargs):

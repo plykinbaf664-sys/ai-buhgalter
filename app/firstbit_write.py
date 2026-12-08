@@ -14,15 +14,20 @@ from urllib.parse import quote, urlencode
 from uuid import UUID, uuid4
 import xml.etree.ElementTree as ET
 
-from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import ConfigDict, Field, ValidationError, ValidationInfo, field_validator, model_validator
 
 from app.domain import (AccountingReference, BackendFailure, BillingBasis, ExecutionReview,
                         ExternalModel, Invoice, InvoiceConflict, InvoicePreview, Label, SourceMarkedForDeletion,
                         Money, OperationState, UserProblem, WritesDisabled, ReadbackMismatch)
-from app.firstbit import FirstBit, HistoricalInvoice, HistoricalLine, Page, Record, ZERO
-from app.firstbit_write_schema import inspect_write_schema
+from app.firstbit import FirstBit, HistoricalInvoice, HistoricalLine, NamedRecord, Page, Record, ZERO
+from app.firstbit_write_schema import (
+    BOOL, CURRENT_VAT_PRICE_FIELD, INVOICE_HEADER_FIELDS, LEGACY_VAT_PRICE_FIELD,
+    PAYMENT_STAGE_FIELDS, PREPAYMENT_OFFSET_FIELDS, WriteSchema, canonical_property,
+    inspect_write_schema, require_wire_fields, wire_name,
+)
 from app.http import bounded_request, ExternalFailure
 from app.operations import OperationJournal
+from app.validation import validate_json
 
 
 class VersionedReference(Record):
@@ -42,6 +47,21 @@ class BankReference(VersionedReference):
     ClosingDate: datetime
     IBAN: str = Field(max_length=100)
     AccountNo: str = Field(max_length=100)
+
+
+class UnitDisplay(Record):
+    InternationalAbbreviation: str = Field(max_length=500)
+
+
+CURRENT_ROW_FIELDS = {
+    'DELETERetentionPeriod': 'Edm.Int64',
+    'ItemDescription': 'Edm.String',
+    'UOMInternationalAbbreviation': 'Edm.String',
+    'TotalDueOnInvoiceDate': 'Edm.Double',
+    'VATAmountPayableOnInvoiceDate': 'Edm.Double',
+    'VATCalculationBaseOnInvoiceDate': 'Edm.Double',
+}
+DISPLAY_MODELS = {'Catalog_Items': NamedRecord, 'Catalog_UOMClassifier': UnitDisplay, 'Catalog_UOM': UnitDisplay}
 
 
 class WriteLine(HistoricalLine):
@@ -66,8 +86,24 @@ class WriteLine(HistoricalLine):
         return value
 
     @model_validator(mode='after')
-    def no_unsupported_accounting(self):
+    def no_unsupported_accounting(self, info: ValidationInfo):
         value = self.model_extra or {}
+        current_layout = info.context == CURRENT_VAT_PRICE_FIELD
+        if current_layout:
+            if value.get('DELETERetentionPeriod') != '0':
+                raise ValueError('Unsupported FirstBit retention period')
+            for key in ('ItemDescription', 'UOMInternationalAbbreviation'):
+                display = value.get(key)
+                if not isinstance(display, str) or len(display) > 500:
+                    raise ValueError('Invalid FirstBit inventory display value')
+            for key, expected in (
+                ('TotalDueOnInvoiceDate', self.AmountTotal),
+                ('VATAmountPayableOnInvoiceDate', self.VATAmount),
+                ('VATCalculationBaseOnInvoiceDate', self.AmountTotal - self.VATAmount),
+            ):
+                actual = value.get(key)
+                if type(actual) not in (int, float) or Decimal(str(actual)) != expected:
+                    raise ValueError('FirstBit invoice-date amount differs from row totals')
         if value:
             def neutral(key, item):
                 if item is None or item is False or isinstance(item, (int, float, Decimal)) and item == 0:
@@ -80,6 +116,8 @@ class WriteLine(HistoricalLine):
                     or key in ('ConnectionKey', 'DELETESerialNumbersConnectionKey', 'RowHash', 'RowID', 'RetentionPeriod')
                        and re.fullmatch(r'0+', item) is not None)
             for key, item in value.items():
+                if current_layout and key in CURRENT_ROW_FIELDS:
+                    continue  # The current layout has exact checks for these properties above.
                 if key == 'Ref_Key' or neutral(key, item):
                     continue
                 if key.endswith('_Type') and item == 'StandardODATA.Undefined' and neutral(key[:-5], value.get(key[:-5])):
@@ -103,9 +141,9 @@ class PaymentStage(ExternalModel):
     LineNumber: int = Field(ge=1, le=2**63-1)
     Amount: Money
     BlockShipping: bool
-    BlockSupplying: bool
+    BlockSupplying: bool = Field(validation_alias=PAYMENT_STAGE_FIELDS['BlockSupplying'])
     Days: int = Field(ge=0, le=3650)
-    PayDate: datetime
+    PayDate: datetime = Field(validation_alias=PAYMENT_STAGE_FIELDS['PayDate'])
     Percent: Decimal = Field(ge=0, le=100)
     StageType: Label
 
@@ -146,7 +184,8 @@ class WriteDocument(HistoricalInvoice):
     ProjectPosition: Label
     ProjectTaskPosition: Label
     Emirate: str = Field(max_length=100)
-    OffsetAdvancesDebtsAutomatically: Literal['Yes', 'No']
+    OffsetAdvancesDebtsAutomatically: Literal['Yes', 'No'] = Field(
+        validation_alias=PREPAYMENT_OFFSET_FIELDS['OffsetAdvancesDebtsAutomatically'])
     Repetition: int = Field(ge=1, le=1)
     # Historical source links may be nonempty. They are provenance of that
     # document; a new standalone Invoice never inherits them.
@@ -201,6 +240,11 @@ LINE_GL = ('GLAccount_GL_Key', 'SalesRevenueGLAccount_GL_Key', 'OutputVATGLAccou
 OPTIONAL_HEADER_REFS = {'BaseUnit_Key': 'Catalog_BaseUnits', 'Department_Key': 'Catalog_BaseUnits', 'PriceKind_Key': 'Catalog_PriceKinds'}
 LINE_REFS = {'BaseUnit_Key': 'Catalog_BaseUnits', 'BusinessActivity_Key': 'Catalog_BusinessActivities', 'ExpenseItem_Key': 'Catalog_ExpenseItems', 'IncomeItem_Key': 'Catalog_IncomeItems'}
 HEADER_VALUES = ('TaxInvoiceIsRequired', 'BaseUnitPosition', 'CustomerOrderPosition', 'IncomingDocumentInfoPosition', 'PositionCell', 'ProjectPosition', 'ProjectTaskPosition', 'Emirate', 'OffsetAdvancesDebtsAutomatically', 'Repetition')
+PREPAYMENT_FLAGS = ('AllowOffsettingPrepaymentsWithNoOrderAgainstAnyOrders',
+                    'AllowOffsettingPrepaymentsWithNoProjectAgainstAnyProjects')
+PREPAYMENT_ROW_TYPE = 'StandardODATA.Document_InventoryExpense_Prepayment_RowType'
+PREPAYMENT_FIELDS = {**dict.fromkeys(PREPAYMENT_FLAGS, BOOL),
+                     'Prepayment': f'Collection({PREPAYMENT_ROW_TYPE})'}
 
 
 def _canonical(value) -> bytes:
@@ -237,12 +281,23 @@ def execution_schema(raw: bytes):
     groups = {'Document_InventoryExpense': (WriteDocument, ('Inventory', 'PaymentTermsStages', 'InventorySets', 'DiscountsMarkupsInventory')),
               **{name: (model, ()) for name, model in REFERENCE_MODELS.items()}}
     consumed = {}
+    prepayment_declared = False
     try:
         for name, (model, collections) in groups.items():
             consumed[name + '.entity_set'] = next(dict(n.attrib) for n in set_nodes if n.attrib['Name'] == name)
             props = {n.attrib['Name']: dict(n.attrib) for n in types[sets[name]] if local(n) == 'Property'}
+            aliases = INVOICE_HEADER_FIELDS if model is WriteDocument else {}
+            if model is WriteDocument:
+                prepayment_declared = any(key in props for key in PREPAYMENT_FIELDS)
+                if core.vat_price_field == CURRENT_VAT_PRICE_FIELD and not prepayment_declared:
+                    raise ValueError()
+                # The additional prepayment behavior is supported only in its neutral state.
+                # Validate the complete capability whenever any part is published.
+                if prepayment_declared and (any(props[key]['Type'] != kind for key, kind in PREPAYMENT_FIELDS.items())
+                                            or local(types[PREPAYMENT_ROW_TYPE]) != 'ComplexType'):
+                    raise ValueError()
             for key, field in model.model_fields.items():
-                actual = props[key]
+                actual = canonical_property(props, key, aliases, core.vat_price_field)
                 expected = (('Edm.String',) if key == 'Owner' else
                             ('Edm.Int64', 'Edm.Int32') if field.annotation is int else
                             ('Edm.Decimal', 'Edm.Double') if field.annotation is Decimal else
@@ -259,8 +314,12 @@ def execution_schema(raw: bytes):
                     row = types[row_type[11:-1]]
                     row_props = {n.attrib['Name']: dict(n.attrib) for n in row if local(n) == 'Property'}
                     row_model = WriteLine if key == 'Inventory' else PaymentStage
+                    row_aliases = PAYMENT_STAGE_FIELDS if row_model is PaymentStage else {}
+                    if (row_model is WriteLine and core.vat_price_field == CURRENT_VAT_PRICE_FIELD
+                            and any(row_props[field]['Type'] != kind for field, kind in CURRENT_ROW_FIELDS.items())):
+                        raise ValueError()
                     for row_key, row_field in row_model.model_fields.items():
-                        prop = row_props[row_key]
+                        prop = canonical_property(row_props, row_key, row_aliases, core.vat_price_field)
                         row_expected = (('Edm.Int64', 'Edm.Int32') if row_field.annotation is int else
                                         ('Edm.Decimal', 'Edm.Double') if row_field.annotation is Decimal else
                                         ('Edm.Guid',) if row_key.endswith('_Key') else
@@ -269,8 +328,14 @@ def execution_schema(raw: bytes):
                         if prop['Type'] not in row_expected:
                             raise ValueError()
                         consumed[name + '.' + key + '.' + row_key] = prop
+        if core.vat_price_field == CURRENT_VAT_PRICE_FIELD:
+            for name, model in DISPLAY_MODELS.items():
+                node = types[sets[name]]
+                if sets[name] != f'StandardODATA.{name}' or local(node) != 'EntityType':
+                    raise ValueError()
+                FirstBit._check_fields(model, {n.attrib['Name']: n.attrib['Type'] for n in node if local(n) == 'Property'})
         sha = hashlib.sha256(_canonical({'core': core.sha256, 'consumed': consumed})).hexdigest()
-        return core.model_copy(update={'sha256': sha})
+        return core.model_copy(update={'sha256': sha, 'prepayment_declared': prepayment_declared})
     except (KeyError, ValueError):
         raise BackendFailure('firstbit_write_schema_mismatch') from None
 
@@ -289,40 +354,74 @@ class FirstBitWrite(FirstBit):
         super().__init__(settings, transport=transport)
         self.journal, self.schema_sha256 = journal, schema_sha256
 
-    async def _schema(self):
-        await self.check_metadata()
-        return execution_schema(await self._get('$metadata', metadata=True)).require_approved(self.schema_sha256)
+    async def _schema(self) -> WriteSchema:
+        raw = await self._get('$metadata', metadata=True)
+        self._check_metadata(raw)
+        return execution_schema(raw).require_approved(self.schema_sha256)
 
-    async def _selected(self, entity, model, predicate):
+    async def _selected(self, entity, model, predicate, *, schema: WriteSchema | None = None):
         if entity not in ('Document_InventoryExpense', *REFERENCE_MODELS):
             raise BackendFailure('firstbit_path')
-        params = {'$format': 'json', '$filter': predicate, '$select': ','.join(model.model_fields), '$top': '2'}
+        if model is WriteDocument and schema is None:
+            raise BackendFailure('firstbit_write_schema_mismatch')
+        vat_field = schema.vat_price_field if schema is not None else LEGACY_VAT_PRICE_FIELD
+        aliases = INVOICE_HEADER_FIELDS if model is WriteDocument else {}
+        selected = [wire_name(key, aliases, vat_field) for key in model.model_fields]
+        expects_prepayment = model is WriteDocument and schema.prepayment_declared
+        if expects_prepayment:
+            selected.extend(PREPAYMENT_FIELDS)
+        params = {'$format': 'json', '$filter': predicate, '$select': ','.join(selected), '$top': '2'}
         url = self.settings.base_url + entity + '?' + urlencode(params, quote_via=quote)
+        def check_shape(decoded):
+            for document in decoded['value']:
+                require_wire_fields(document, INVOICE_HEADER_FIELDS, vat_field)
+                if expects_prepayment and (any(document.get(key) is not False for key in PREPAYMENT_FLAGS)
+                                           or document.get('Prepayment') != []):
+                    raise ValueError('Unsupported FirstBit prepayment settings')
+                for stage in document['PaymentTermsStages']:
+                    require_wire_fields(stage, PAYMENT_STAGE_FIELDS, vat_field)
         try:
             raw = await bounded_request(self._client, 'GET', url, limit=1_000_000, deadline=12)
-            page = Page[model].model_validate_json(raw)
+            page = validate_json(Page[model], raw, check_shape=check_shape if model is WriteDocument else None,
+                                 context=vat_field)
             if page.next_link or len(page.value) > 1:
                 raise ValueError()
             return page.value[0] if page.value else None
         except ExternalFailure:
             raise BackendFailure('firstbit_get_failed') from None
 
-    async def _source(self, reference):
+    async def _source(self, reference, schema):
         result = await self._selected('Document_InventoryExpense', WriteDocument,
-                                      f"Ref_Key eq guid'{UUID(reference)}'")
+                                      f"Ref_Key eq guid'{UUID(reference)}'", schema=schema)
         if result is None or result.Ref_Key != UUID(reference) or result.DeletionMark or not result.Posted:
             raise UserProblem('Исторический источник изменён или недоступен для записи.')
         return result
 
-    async def _plan(self, preview, client_id):
-        await self._schema()
+    async def _verify_inventory_display(self, document: WriteDocument, cache: dict[tuple[str, UUID], str]):
+        for row in document.Inventory:
+            for entity, key, extra, attribute in (
+                ('Catalog_Items', row.Item_Key, 'ItemDescription', 'Description'),
+                (row.UnitOfMeasure_Type.removeprefix('StandardODATA.'), row.UnitOfMeasure,
+                 'UOMInternationalAbbreviation', 'InternationalAbbreviation'),
+            ):
+                identity = entity, key
+                if identity not in cache:
+                    rows = await self._rows(entity, filter=f"Ref_Key eq guid'{key}'", model=DISPLAY_MODELS[entity])
+                    if len(rows) != 1 or key == ZERO or rows[0].Ref_Key != key or rows[0].DeletionMark:
+                        raise ValueError('Unverified FirstBit inventory display reference')
+                    cache[identity] = getattr(rows[0], attribute)
+                if row.model_extra[extra] != cache[identity]:
+                    raise ValueError('FirstBit inventory display differs from its catalog reference')
+
+    async def _plan(self, preview, client_id, *, schema: WriteSchema | None = None):
+        schema = schema if schema is not None else await self._schema()
         from app.firstbit_catalog import CATALOG_REFERENCE, accounting_rows
         catalog = preview.reference == CATALOG_REFERENCE
         history = preview.historical_proposal
         if history is None:
             raise UserProblem('Запись заблокирована: поставщик договора и образца должен совпадать.')
         source_ids = tuple(dict.fromkeys(line.source_id or history.source_id for line in preview.lines))
-        sources = {key: await self._source(key) for key in source_ids}
+        sources = {key: await self._source(key, schema) for key in source_ids}
         primary = sources[source_ids[0]]
         references, evidence, cache = [], [], {}
         if history.contract_entity_id is not None:
@@ -345,6 +444,7 @@ class FirstBitWrite(FirstBit):
             references.append(AccountingReference(role=role, reference_id=str(key), label=value.Description or str(key)))
             return value
 
+        display_cache = {}
         for source in sources.values():
             if not catalog and source.AmountVATIn != preview.price_includes_tax:
                 raise UserProblem('Режим цены исторического образца изменился. Подготовьте новый preview.')
@@ -365,7 +465,11 @@ class FirstBitWrite(FirstBit):
             if any(getattr(source, key) != getattr(primary, key) for key in (*HEADER_REFS, *OPTIONAL_HEADER_REFS, *HEADER_VALUES,
                     'DocumentCurrency_Key', 'AccountingCurrency_Key', 'NationalCurrency_Key')):
                 raise UserProblem('Учётные реквизиты источников различаются. Запись заблокирована.')
-            evidence.append(source.model_dump_json())
+            if schema.vat_price_field == CURRENT_VAT_PRICE_FIELD:
+                await self._verify_inventory_display(source, display_cache)
+                evidence.append(source.model_dump_json(exclude={'Inventory': {'__all__': set(CURRENT_ROW_FIELDS)}}))
+            else:
+                evidence.append(source.model_dump_json())
         # An invoice requested from historical prices is a new standalone
         # accounting document. Source-document links belong to the old document
         # and are deliberately omitted, disclosed and bound into the review.
@@ -513,10 +617,11 @@ class FirstBitWrite(FirstBit):
             raise InvoiceConflict()
         return payload
 
-    def _frozen_readback_payload(self,basis):
+    def _frozen_readback_payload(self, basis, schema):
         return self._frozen_payload(basis)
 
-    async def _remote(self, basis, operation_id):
+    async def _remote(self, basis, operation_id, *, schema: WriteSchema | None = None):
+        schema = schema if schema is not None else await self._schema()
         marker = self._marker(basis, operation_id)
         # Scope by typed identities/date, page minimal headers, match marker locally.
         # No string-search syntax or arbitrary query is needed for reconciliation.
@@ -554,10 +659,11 @@ class FirstBitWrite(FirstBit):
             raise InvoiceConflict()
         if not matches:
             return None
-        value = await self._selected('Document_InventoryExpense', WriteDocument, f"Ref_Key eq guid'{matches[0]}'")
+        value = await self._selected('Document_InventoryExpense', WriteDocument,
+                                     f"Ref_Key eq guid'{matches[0]}'", schema=schema)
         if value is None or value.Ref_Key != matches[0]:
             raise InvoiceConflict()
-        expected = self._frozen_readback_payload(basis)
+        expected = self._frozen_readback_payload(basis, schema)
         actual = value.model_dump()
         for key in ('FactorAccCur', 'Repetition'):
             actual[key] = str(actual[key])
@@ -577,12 +683,15 @@ class FirstBitWrite(FirstBit):
             raise ReadbackMismatch()
         if value.Comment != marker or _canonical({key: actual[key] for key in compared}) != _canonical(compared):
             raise ReadbackMismatch()
+        if schema.vat_price_field == CURRENT_VAT_PRICE_FIELD:
+            await self._verify_inventory_display(value, {})
         return Invoice(document_id=str(value.Ref_Key), number=value.Number, posted=value.Posted, client_id=basis.client_id,
             basis_key=basis.key, revision=value.DataVersion, preview_digest=basis.preview.digest)
 
     async def read_operation(self, basis, operation_id):
-        self._frozen_readback_payload(basis)
-        invoice = await self._remote(basis, operation_id)
+        schema = await self._schema()
+        self._frozen_readback_payload(basis, schema)
+        invoice = await self._remote(basis, operation_id, schema=schema)
         if invoice is not None:
             return OperationState(operation_id=operation_id, status='posted' if invoice.posted else 'draft', invoice=invoice)
         stored = self.journal.get(operation_id)
@@ -598,13 +707,20 @@ class FirstBitWrite(FirstBit):
         if existing is not None:
             return existing
         # Reread source/references/schema; changed evidence revokes admission.
-        if await self._plan(basis.preview, basis.client_id) != basis.preview.execution_review:
+        schema = await self._schema()
+        if await self._plan(basis.preview, basis.client_id, schema=schema) != basis.preview.execution_review:
             raise InvoiceConflict()
+        fields_on_wire = {wire_name(key, INVOICE_HEADER_FIELDS, schema.vat_price_field): value
+                          for key, value in expected.items()}
+        fields_on_wire['PaymentTermsStages'] = [
+            {wire_name(key, PAYMENT_STAGE_FIELDS, schema.vat_price_field): value for key, value in row.items()}
+            for row in expected['PaymentTermsStages']
+        ]
+        payload = _canonical({**fields_on_wire, 'Comment': self._marker(basis, operation_id)})
         self.journal.claim_provider_request(operation_id, 'create')
-        payload = {**expected, 'Comment': self._marker(basis, operation_id)}
         try:
             await bounded_request(self._client, 'POST', self.settings.base_url + 'Document_InventoryExpense',
-                content=_canonical(payload), headers={'Content-Type': 'application/json', 'Accept': 'application/json'},
+                content=payload, headers={'Content-Type': 'application/json', 'Accept': 'application/json'},
                 limit=1_000_000, deadline=20)
         except ExternalFailure:
             raise BackendFailure('firstbit_create_uncertain') from None

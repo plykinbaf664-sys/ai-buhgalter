@@ -103,7 +103,7 @@ def test_provider_guard_refetches_metadata_and_never_enables_mutations():
             with pytest.raises(WritesDisabled):
                 await backend.ensure_draft(None, None)
             assert backend.preview_only and all(call.method == 'GET' for call in fixture.calls)
-            assert len(fixture.calls) == 4
+            assert len(fixture.calls) == 2
         finally:
             await backend.aclose()
     asyncio.run(scenario())

@@ -9,19 +9,22 @@ from uuid import UUID
 
 from app.domain import BackendFailure, InvoiceConflict, TaxInvoiceReference, TaxInvoicePdf, TaxPdfProvenance, WritesDisabled, AccountingReference, InvoicePreview
 from app.firstbit_write import FirstBitWrite, execution_schema, _canonical
-from app.firstbit_tax import find_tax_record, read_tax_operation, tax_schema, registration_schema, supplier_registration
+from app.firstbit_write_schema import WriteSchema
+from app.firstbit_tax import find_tax_record, inspect_tax_schema, read_tax_operation, registration_schema, supplier_registration
 
 
 def legacy_execution_schema(raw):
     source=execution_schema(raw)
-    combined=hashlib.sha256((source.sha256+':'+tax_schema(raw)).encode()).hexdigest()
+    tax_sha256,tax_vat_field=inspect_tax_schema(raw)
+    if tax_vat_field!=source.vat_price_field:raise BackendFailure('firstbit_tax_schema_mismatch')
+    combined=hashlib.sha256((source.sha256+':'+tax_sha256).encode()).hexdigest()
     return source.model_copy(update={'sha256':combined})
 
 
 def full_execution_schema(raw):
     legacy=legacy_execution_schema(raw)
     combined=hashlib.sha256((legacy.sha256+':'+registration_schema(raw)).encode()).hexdigest()
-    return legacy.model_copy(update={'sha256':combined})
+    return legacy.model_copy(update={'sha256':combined,'legacy_sha256':legacy.sha256})
 
 
 class FirstBitProduction(FirstBitWrite):
@@ -43,21 +46,20 @@ class FirstBitProduction(FirstBitWrite):
         try:await self.ui.aclose()
         finally:await super().aclose()
 
-    async def _schema(self):
+    async def _schema(self) -> WriteSchema:
         raw=await self._get('$metadata',metadata=True)
-        full_execution_schema(raw).require_approved(self.schema_sha256)
-        self._verified_legacy_schema_sha256=legacy_execution_schema(raw).sha256
+        return full_execution_schema(raw).require_approved(self.schema_sha256)
 
     def _require_current_review(self,basis):
         if basis.preview.execution_review is None or basis.preview.execution_review.schema_sha256!=self.schema_sha256:raise WritesDisabled()
 
-    def _frozen_readback_payload(self,basis):
+    def _frozen_readback_payload(self,basis,schema):
         review=basis.preview.execution_review
+        if review is None:raise WritesDisabled()
         if review.schema_sha256==self.schema_sha256:return self._frozen_payload(basis)
         # A compatible older confirmed snapshot can reconcile already-created
         # documents without rewriting its digest. It cannot authorize a mutation.
-        if (basis.preview.write_blocker or review.schema_sha256!=
-                getattr(self,'_verified_legacy_schema_sha256',None)):
+        if basis.preview.write_blocker or review.schema_sha256!=schema.legacy_sha256:
             raise WritesDisabled()
         payload=self._payload(basis.preview,review,basis.client_id)
         if hashlib.sha256(_canonical(payload)).hexdigest()!=review.payload_sha256:raise InvoiceConflict()
@@ -72,8 +74,8 @@ class FirstBitProduction(FirstBitWrite):
         issuer=preview.issuer.model_copy(update={'tax_number':registration.TRNVAT})
         return InvoicePreview(**{**preview.model_dump(),'issuer':issuer})
 
-    async def _plan(self,preview,client_id):
-        review=await super()._plan(preview,client_id)
+    async def _plan(self,preview,client_id,*,schema=None):
+        review=await super()._plan(preview,client_id,schema=schema)
         link,registration=await self._registration(preview)
         if preview.issuer.tax_number!=registration.TRNVAT:raise InvoiceConflict()
         refs=(AccountingReference(role='issuer:vat_registration',reference_id=str(registration.Ref_Key),
@@ -82,13 +84,6 @@ class FirstBitProduction(FirstBitWrite):
                 label='VAT effective period'))
         return review.model_copy(update={'references':(*review.references,*refs),
             'evidence_sha256':hashlib.sha256((review.evidence_sha256+link.model_dump_json()+registration.model_dump_json()).encode()).hexdigest()})
-
-    async def read_operation(self,basis,operation_id):
-        await self._schema()
-        # Reconciliation concerns this operation's marker and document only.
-        # Opening the historical sample in a browser can fail independently
-        # and must never block a fresh, not-yet-created Invoice.
-        return await super().read_operation(basis,operation_id)
 
     async def ensure_posted(self,basis,invoice,operation_id):
         self._require_current_review(basis)
@@ -99,10 +94,10 @@ class FirstBitProduction(FirstBitWrite):
         if current.posted:return current
         if current!=invoice:raise InvoiceConflict()
         async def before_action():
-            await self._schema()
+            schema=await self._schema()
             _,registration=await self._registration(basis.preview)
             if registration.TRNVAT!=basis.preview.issuer.tax_number:raise InvoiceConflict()
-            if await self._remote(basis,operation_id)!=current:raise InvoiceConflict()
+            if await self._remote(basis,operation_id,schema=schema)!=current:raise InvoiceConflict()
         async def before_send():
             self.journal.claim_provider_request(operation_id,'post')
         async def on_rejected():
@@ -116,8 +111,9 @@ class FirstBitProduction(FirstBitWrite):
                 if attempt or str(error)!='firstbit_ui_session_unavailable':
                     raise
         posted=None
+        schema=await self._schema()
         for attempt in range(12):
-            posted=await self._remote(basis,operation_id)
+            posted=await self._remote(basis,operation_id,schema=schema)
             if posted is not None and posted.posted:break
             await asyncio.sleep(.5)
         if posted is None or not posted.posted or posted.document_id!=current.document_id:
@@ -125,22 +121,23 @@ class FirstBitProduction(FirstBitWrite):
         return posted
 
     async def read_tax_operation(self,basis,source,operation_id):
-        state=await read_tax_operation(self,basis,source,operation_id)
-        return state
+        schema=await self._schema()
+        return await read_tax_operation(self,basis,source,operation_id,vat_field=schema.vat_price_field)
 
     async def ensure_tax_invoice(self,basis,source,operation_id):
         self._require_current_review(basis)
-        current=await self._remote(basis,operation_id)
+        schema=await self._schema()
+        current=await self._remote(basis,operation_id,schema=schema)
         if current!=source or not current.posted:raise InvoiceConflict()
-        existing=await find_tax_record(self,basis,source)
+        existing=await find_tax_record(self,basis,source,schema.vat_price_field)
         if existing is not None:
             return TaxInvoiceReference(document_id=str(existing.Ref_Key),source_document_id=source.document_id)
         async def before_action():
-            await self._schema()
+            fresh=await self._schema()
             _,registration=await self._registration(basis.preview)
             if registration.TRNVAT!=basis.preview.issuer.tax_number:raise InvoiceConflict()
-            if await self._remote(basis,operation_id)!=source:raise InvoiceConflict()
-            if await find_tax_record(self,basis,source) is not None:raise InvoiceConflict()
+            if await self._remote(basis,operation_id,schema=fresh)!=source:raise InvoiceConflict()
+            if await find_tax_record(self,basis,source,fresh.vat_price_field) is not None:raise InvoiceConflict()
         async def before_send():
             self.journal.claim_provider_request(operation_id,'generate_tax')
         async def on_rejected():
@@ -148,8 +145,9 @@ class FirstBitProduction(FirstBitWrite):
         await self.ui.generate_tax_invoice(UUID(source.document_id),source.number,before_action,
                                            before_send=before_send,on_rejected=on_rejected)
         created=None
+        schema=await self._schema()
         for attempt in range(12):
-            created=await find_tax_record(self,basis,source)
+            created=await find_tax_record(self,basis,source,schema.vat_price_field)
             if created is not None:break
             await asyncio.sleep(.5)
         if created is None:raise BackendFailure('firstbit_tax_generate_uncertain')
@@ -159,15 +157,16 @@ class FirstBitProduction(FirstBitWrite):
         self._require_current_review(basis)
         stored=self.journal.get(operation_id)
         if stored is None or stored.invoice is None:raise WritesDisabled()
-        source=await self._remote(basis,operation_id)
+        schema=await self._schema()
+        source=await self._remote(basis,operation_id,schema=schema)
         if source is None or not source.posted:raise InvoiceConflict()
-        current=await find_tax_record(self,basis,source)
+        current=await find_tax_record(self,basis,source,schema.vat_price_field)
         if current is None or str(current.Ref_Key)!=invoice.document_id:raise InvoiceConflict()
         if current.Posted:return TaxInvoiceReference(document_id=invoice.document_id,source_document_id=source.document_id)
         if current.DataVersion!=invoice.revision:raise InvoiceConflict()
         async def before_action():
-            await self._schema()
-            fresh=await find_tax_record(self,basis,source)
+            schema=await self._schema()
+            fresh=await find_tax_record(self,basis,source,schema.vat_price_field)
             if fresh!=current:raise InvoiceConflict()
         async def before_send():
             self.journal.claim_provider_request(operation_id,'post_tax')
@@ -182,8 +181,9 @@ class FirstBitProduction(FirstBitWrite):
                 if attempt or str(error)!='firstbit_ui_session_unavailable':
                     raise
         posted=None
+        schema=await self._schema()
         for attempt in range(12):
-            posted=await find_tax_record(self,basis,source)
+            posted=await find_tax_record(self,basis,source,schema.vat_price_field)
             if posted is not None and posted.Posted:break
             await asyncio.sleep(.5)
         if posted is None or not posted.Posted or str(posted.Ref_Key)!=invoice.document_id:
@@ -200,8 +200,8 @@ class FirstBitProduction(FirstBitWrite):
         source=await self._remote(basis,operation_id)
         if source is None or not source.posted or source.document_id!=invoice.source_document_id:raise InvoiceConflict()
         async def before_action():
-            await self._schema()
-            current=await find_tax_record(self,basis,source)
+            schema=await self._schema()
+            current=await find_tax_record(self,basis,source,schema.vat_price_field)
             if current is None or not current.Posted or str(current.Ref_Key)!=invoice.document_id or current.DataVersion!=invoice.revision:
                 raise InvoiceConflict()
         content=await self.ui.print_tax_invoice(UUID(invoice.document_id),invoice.number,before_action)

@@ -10,12 +10,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.ai import CommandInterpreter
-from app.domain import (ClientCandidate, ClientCandidates, ClientChoiceRequired, InvoiceCommand, PreparedInvoice, ResolvedClient,
+from app.domain import (BackendFailure, ClientCandidate, ClientCandidates, ClientChoiceRequired, InvoiceCommand, PreparedInvoice, ResolvedClient,
                         ServiceCandidates, ServiceChoiceRequired,
                         InitialQuantityRequired, SourceMarkedForDeletion, ReadbackMismatch,
                         Label, PreviewLineOrigin, ServiceProblem, ServiceSelection, StrictModel, UserProblem, WorkflowFailure)
 from app.http import ExternalFailure
-from app.service import InvoiceService, event, safe_backend_error
+from app.service import FIRSTBIT_SCHEMA_ERRORS, InvoiceService, event, safe_backend_error
 from app.telegram import DeliveryFailure, Telegram
 from app.telegram_models import CallbackQuery, InlineButton, InlineKeyboardMarkup, Message
 from app.voice import SpeechToText, UncertainTranscript
@@ -140,6 +140,10 @@ def failure_text(exc: WorkflowFailure) -> str:
                 '/retry проверит этот же счёт; повторно создавать документ вслепую бот не будет.')
     if exc.stage == "resolve":
         return "Не удалось получить данные 1С. Создание документа не запускалось. Повторите чтение командой /retry — наговаривать запрос заново не нужно."
+    if exc.stage == "schema":
+        if exc.operation_id is not None:
+            return "1С вернула незнакомый формат данных. Сверка счёта остановилась."
+        return "1С вернула незнакомый формат данных. Подготовка счёта прервалась до создания документа."
     if exc.stage == "write_disabled":
         return "Запись в настоящую 1С отключена. Обратитесь к оператору."
     if exc.stage == "stale":
@@ -637,8 +641,9 @@ class Bot:
                     raise
                 except Exception as exc:
                     self.contexts.pop(uid, None)
-                    event(request_id=request_id, user_id=uid, stage="company_search", status="error", error=safe_backend_error(exc))
-                    raise WorkflowFailure("resolve", None) from None
+                    code = safe_backend_error(exc)
+                    event(request_id=request_id, user_id=uid, stage="company_search", status="error", error=code)
+                    raise WorkflowFailure("schema" if code in FIRSTBIT_SCHEMA_ERRORS else "resolve", None) from None
                 if draft.invoice_date is None and draft.service_period is None:
                     return f"Компания выбрана: {fresh.display_name}. Укажите дату счёта или период услуг."
                 try:
@@ -709,8 +714,9 @@ class Bot:
         except UserProblem:
             raise
         except Exception as exc:
-            event(request_id=request_id, user_id=uid, stage="company_search", status="error", error=safe_backend_error(exc))
-            raise WorkflowFailure("resolve", None) from None
+            code = safe_backend_error(exc)
+            event(request_id=request_id, user_id=uid, stage="company_search", status="error", error=code)
+            raise WorkflowFailure("schema" if code in FIRSTBIT_SCHEMA_ERRORS else "resolve", None) from None
         event(request_id=request_id, user_id=uid, stage="company_search", status="candidates")
         return self.show_client_choices(uid, None, choices, draft=draft)
 
@@ -725,7 +731,7 @@ class Bot:
         except WorkflowFailure as exc:
             if self.service.readonly_preview(pending.prepared):
                 self.pending.pop(uid, None)
-            elif exc.state == "unknown":
+            elif exc.stage != "schema" and exc.state == "unknown":
                 journal = self.service.journal
                 if journal is None or journal.get_for_user(pending.prepared.operation_id, uid) is not None:
                     self.pending.pop(uid, None)
@@ -1360,7 +1366,14 @@ class Bot:
         try:
             if receipt.response_text is None:
                 if receipt.prepared is None:
-                    prepared = await self.prepare(message, request_id)
+                    try:
+                        prepared = await self.prepare(message, request_id)
+                    except BackendFailure as exc:
+                        code = safe_backend_error(exc)
+                        if code not in FIRSTBIT_SCHEMA_ERRORS:
+                            raise
+                        event(request_id=request_id, user_id=uid, stage="resolve", status="error", error=code)
+                        raise WorkflowFailure("schema", None) from None
                     if isinstance(prepared, ConfirmationPrompt):
                         receipt.response_text = prepared.text
                         receipt.response_markup = prepared.reply_markup
@@ -1431,7 +1444,7 @@ class Bot:
                         except WorkflowFailure as first:
                             if (getattr(self.service.onec, 'requires_tax_invoice', False) is not True
                                     or first.state not in ('draft', 'posted')
-                                    or first.stage in ('source_deleted', 'stale', 'write_disabled')
+                                    or first.stage in ('schema', 'source_deleted', 'stale', 'write_disabled')
                                     or background_attempt >= 0):
                                 raise
                             # One bounded GET-first continuation of the same frozen

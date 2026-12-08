@@ -126,7 +126,7 @@ def select_accounts(records, entity_id, item_id):
     return chosen
 
 
-async def resolve_catalog_basis(adapter, command, company, contract):
+async def resolve_catalog_basis(adapter, command, company, contract, vat_field):
     catalog_schema(await adapter._get('$metadata', metadata=True))
     edits = {edit.line_number: edit for edit in command.preview_overrides}
     if not command.services or set(edits) != set(range(1, len(command.services) + 1)):
@@ -155,7 +155,7 @@ async def resolve_catalog_basis(adapter, command, company, contract):
         lines.append(line.overridden(edit.user_edit(), tax))
     # Only the validated header/accounting context comes from a prior document.
     # No item lookup, source-line identity, price, quantity or tax comes from it.
-    history = await adapter._history_rows(company, contract, command)
+    history = await adapter._history_rows(company, contract, command, vat_field)
     source = next((s for s in history if str(s.Ref_Key) == command.preview_source_id), None) if command.preview_source_id else history[0]
     if source is None or source.DocumentCurrency_Key != contract.AccountsCurrency_Key:
         raise UserProblem('Учётные реквизиты компании изменились. Подготовьте новый preview.')

@@ -659,6 +659,10 @@ class WritesDisabled(Exception):
     pass
 
 
+class SchemaNotApproved(WritesDisabled):
+    """Fresh provider metadata differs from the approved write contract."""
+
+
 class WorkflowFailure(Exception):
     def __init__(self, stage: str, document_id: str | None,
                  operation_id: str | None = None, state: str = "unknown"):
