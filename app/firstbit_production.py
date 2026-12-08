@@ -1,13 +1,17 @@
 """Existing FirstBit writer plus native UI finalization/printing and OData authority."""
 import asyncio
-import httpx
 import hashlib
 import json
+from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime,time
 from pathlib import Path
 from uuid import UUID
 
+import httpx
+
 from app.domain import BackendFailure, InvoiceConflict, TaxInvoiceReference, TaxInvoicePdf, TaxPdfProvenance, WritesDisabled, AccountingReference, InvoicePreview
+from app.firstbit import FirstBitSessionCleanupUnavailable
 from app.firstbit_write import FirstBitWrite, execution_schema, _canonical
 from app.firstbit_write_schema import WriteSchema
 from app.firstbit_tax import find_tax_record, inspect_tax_schema, read_tax_operation, registration_schema, supplier_registration
@@ -27,7 +31,47 @@ def full_execution_schema(raw):
     return legacy.model_copy(update={'sha256':combined,'legacy_sha256':legacy.sha256})
 
 
+class _FirstBitSessionClient(httpx.AsyncClient):
+    """Keep the production OData streams outside exclusive native windows."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.session_lock = asyncio.Lock()
+        self._check_context = ContextVar('firstbit_native_preflight', default=None)
+        self._active_check = None
+        self.ui = None
+
+    def require_safe_session(self):
+        if getattr(self.ui, 'session_cleanup_blocked', False):
+            raise FirstBitSessionCleanupUnavailable()
+
+    async def run_preflight(self, check):
+        # bounded_request runs stream() in a child task via wait_for. Use an
+        # expiring capability so only this trusted callback can reenter.
+        permission = object()
+        self._active_check = permission
+        token = self._check_context.set(permission)
+        try:
+            await check()
+        finally:
+            self._active_check = None
+            self._check_context.reset(token)
+
+    @asynccontextmanager
+    async def stream(self, *args, **kwargs):
+        permission = self._check_context.get()
+        guard = (
+            nullcontext() if permission is not None and permission is self._active_check
+            else self.session_lock
+        )
+        async with guard:
+            self.require_safe_session()
+            async with super().stream(*args, **kwargs) as response:
+                yield response
+
+
 class FirstBitProduction(FirstBitWrite):
+    _client_type = _FirstBitSessionClient
     posting_enabled=True
     native_pdf_available=True
     requires_tax_invoice=True
@@ -41,10 +85,20 @@ class FirstBitProduction(FirstBitWrite):
                 limits=httpx.Limits(max_keepalive_connections=0))
         super().__init__(settings,journal=journal,schema_sha256=schema_sha256,transport=transport)
         self.ui=ui
+        self._client.ui = ui
 
     async def aclose(self):
-        try:await self.ui.aclose()
-        finally:await super().aclose()
+        async with self._client.session_lock:
+            try:await self.ui.aclose()
+            finally:await super().aclose()
+
+    async def _native_action(self, action, before_action, *args, **kwargs):
+        async def check():
+            await self._client.run_preflight(before_action)
+
+        async with self._client.session_lock:
+            self._client.require_safe_session()
+            return await action(*args, check, **kwargs)
 
     async def _schema(self) -> WriteSchema:
         raw=await self._get('$metadata',metadata=True)
@@ -104,8 +158,9 @@ class FirstBitProduction(FirstBitWrite):
             self.journal.reject_native_post_before_application(operation_id,'post')
         for attempt in range(2):
             try:
-                await self.ui.post_document('InventoryExpense',UUID(current.document_id),current.number,
-                                            before_action,before_send=before_send,on_rejected=on_rejected)
+                await self._native_action(self.ui.post_document,before_action,'InventoryExpense',
+                                          UUID(current.document_id),current.number,
+                                          before_send=before_send,on_rejected=on_rejected)
                 break
             except BackendFailure as error:
                 if attempt or str(error)!='firstbit_ui_session_unavailable':
@@ -142,8 +197,9 @@ class FirstBitProduction(FirstBitWrite):
             self.journal.claim_provider_request(operation_id,'generate_tax')
         async def on_rejected():
             self.journal.reject_tax_generation_before_application(operation_id)
-        await self.ui.generate_tax_invoice(UUID(source.document_id),source.number,before_action,
-                                           before_send=before_send,on_rejected=on_rejected)
+        await self._native_action(self.ui.generate_tax_invoice,before_action,
+                                  UUID(source.document_id),source.number,
+                                  before_send=before_send,on_rejected=on_rejected)
         created=None
         schema=await self._schema()
         for attempt in range(12):
@@ -174,8 +230,9 @@ class FirstBitProduction(FirstBitWrite):
             self.journal.reject_native_post_before_application(operation_id,'post_tax')
         for attempt in range(2):
             try:
-                await self.ui.post_document('TaxInvoice',UUID(invoice.document_id),invoice.number,
-                                            before_action,before_send=before_send,on_rejected=on_rejected)
+                await self._native_action(self.ui.post_document,before_action,'TaxInvoice',
+                                          UUID(invoice.document_id),invoice.number,
+                                          before_send=before_send,on_rejected=on_rejected)
                 break
             except BackendFailure as error:
                 if attempt or str(error)!='firstbit_ui_session_unavailable':
@@ -204,7 +261,8 @@ class FirstBitProduction(FirstBitWrite):
             current=await find_tax_record(self,basis,source,schema.vat_price_field)
             if current is None or not current.Posted or str(current.Ref_Key)!=invoice.document_id or current.DataVersion!=invoice.revision:
                 raise InvoiceConflict()
-        content=await self.ui.print_tax_invoice(UUID(invoice.document_id),invoice.number,before_action)
+        content=await self._native_action(self.ui.print_tax_invoice,before_action,
+                                          UUID(invoice.document_id),invoice.number)
         pdf=TaxInvoicePdf(content=content,provenance=TaxPdfProvenance(document_id=invoice.document_id,
             source_document_id=source.document_id,document_revision=invoice.revision,
             print_manager='Document.TaxInvoice',template='TaxInvoiceLandscapeEN'))

@@ -6,8 +6,10 @@ import httpx
 import pytest
 
 from app.domain import BackendFailure, WorkflowFailure
-from app.firstbit import FirstBitSettings
+from app.firstbit import FirstBitSessionCleanupUnavailable, FirstBitSettings
 from app.firstbit_production import FirstBitProduction, full_execution_schema
+from app.firstbit_ui import FirstBitUI
+from app.http import bounded_request
 from app.operations import OperationJournal
 from app.service import InvoiceService
 from scripts.firstbit_fixture import ref
@@ -64,6 +66,215 @@ def backend(fixture,path,ui):
         password='SYNTHETIC-ONLY',readonly_account=False,write_account=True,bookkeeping_item_id=UUID(ref(5)))
     return FirstBitProduction(settings,journal=OperationJournal(path,namespace='synthetic-production',create=True),
         schema_sha256=full_execution_schema(fixture.metadata).sha256,ui=ui,transport=httpx.MockTransport(fixture.respond))
+
+
+@pytest.mark.parametrize('stage', ['InventoryExpense', 'generate', 'TaxInvoice', 'print'])
+def test_native_window_blocks_independent_odata_until_cleanup(tmp_path, stage):
+    async def scenario():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        closed = asyncio.Event()
+        odata_started = asyncio.Event()
+        fixture = TaxFixture()
+        respond = fixture.respond
+
+        def observed_response(request):
+            if request.headers.get('X-Synthetic-Probe'):
+                assert closed.is_set()
+                odata_started.set()
+                return httpx.Response(200, content=b'probe')
+            return respond(request)
+
+        fixture.respond = observed_response
+
+        class ObservedUI(SyntheticNativeUI):
+            async def observe(self, name, action, check, *args, **kwargs):
+                async def checked():
+                    await check()
+                    if name == stage:
+                        entered.set()
+                        await release.wait()
+                try:
+                    return await action(*args, checked, **kwargs)
+                finally:
+                    if name == stage:
+                        closed.set()
+
+            async def post_document(self, kind, reference, number, before_action, **kwargs):
+                await self.observe(kind, super().post_document, before_action, kind, reference, number, **kwargs)
+
+            async def generate_tax_invoice(self, reference, number, before_action, **kwargs):
+                await self.observe('generate', super().generate_tax_invoice, before_action,
+                                   reference, number, **kwargs)
+
+            async def print_tax_invoice(self, reference, number, before_action):
+                return await self.observe('print', super().print_tax_invoice, before_action, reference, number)
+
+        ui = ObservedUI(fixture, auto_posted=False)
+        provider = backend(fixture, tmp_path / 'private/operations.sqlite', ui)
+        try:
+            prepared = await prepare(provider)
+            ui.prepared = prepared
+            service = InvoiceService(provider, journal=provider.journal, allow_real_writes=True)
+            operation = asyncio.create_task(service.execute(prepared, 'native-isolation', 123))
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            read = asyncio.create_task(bounded_request(provider._client, 'GET',
+                provider.settings.base_url + '$metadata', headers={'X-Synthetic-Probe': '1'}))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not read.done() and not odata_started.is_set()
+            release.set()
+            assert await asyncio.wait_for(read, timeout=3) == b'probe'
+            assert (await asyncio.wait_for(operation, timeout=3)).pdf
+            assert ui.posts == ui.generates == ui.tax_posts == ui.prints == 1
+        finally:
+            release.set()
+            await provider.aclose()
+    asyncio.run(scenario())
+
+
+def test_native_waits_for_stream_body_and_cancellation_releases_session_gate(tmp_path):
+    async def scenario():
+        reading = asyncio.Event()
+        allow_body = asyncio.Event()
+        closed = asyncio.Event()
+        native_open = asyncio.Event()
+        deferred_started = asyncio.Event()
+        delayed_read = None
+        fixture = TaxFixture()
+        respond = fixture.respond
+
+        class SlowBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                reading.set()
+                await allow_body.wait()
+                yield b'probe'
+
+            async def aclose(self):
+                closed.set()
+
+        def observed_response(request):
+            probe = request.headers.get('X-Synthetic-Probe')
+            if probe == 'held':
+                return httpx.Response(200, stream=SlowBody())
+            if probe == 'deferred':
+                deferred_started.set()
+                return httpx.Response(200, content=b'deferred')
+            return respond(request)
+
+        fixture.respond = observed_response
+        provider = backend(fixture, tmp_path / 'private/operations.sqlite', SyntheticNativeUI(fixture))
+        url = provider.settings.base_url + '$metadata'
+
+        async def defer_read():
+            await native_open.wait()
+            return await bounded_request(provider._client, 'GET', url, headers={'X-Synthetic-Probe': 'deferred'})
+
+        async def check():
+            nonlocal delayed_read
+            assert await provider._get('$metadata', metadata=True) == fixture.metadata
+            # This child inherits the callback's context but starts its request
+            # after the callback exits and the native form opens.
+            delayed_read = asyncio.create_task(defer_read())
+
+        async def native(before_action):
+            assert closed.is_set()
+            await before_action()
+            native_open.set()
+            await asyncio.Event().wait()
+
+        read = action = None
+        try:
+            read = asyncio.create_task(bounded_request(provider._client, 'GET', url,
+                                                       headers={'X-Synthetic-Probe': 'held'}))
+            await asyncio.wait_for(reading.wait(), timeout=3)
+            action = asyncio.create_task(provider._native_action(native, check))
+            await asyncio.sleep(0)
+            assert not native_open.is_set()
+            read.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await read
+            await asyncio.wait_for(native_open.wait(), timeout=3)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not deferred_started.is_set()
+            action.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await action
+            assert await asyncio.wait_for(delayed_read, timeout=3) == b'deferred'
+        finally:
+            tasks = [task for task in (read, action, delayed_read) if task is not None]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await provider.aclose()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('shutdown_succeeds', [True, False])
+def test_pending_or_failed_native_shutdown_blocks_odata_and_native_entry(tmp_path, shutdown_succeeds):
+    async def scenario():
+        fixture = TaxFixture()
+        respond = fixture.respond
+        requested = []
+
+        def observe(request):
+            requested.append(request)
+            return respond(request)
+
+        fixture.respond = observe
+        ui = FirstBitUI.__new__(FirstBitUI)
+        ui._pw = None
+        closing = asyncio.Event()
+        allow_close = asyncio.Event()
+
+        class Context:
+            async def close(self):
+                closing.set()
+                await allow_close.wait()
+                if not shutdown_succeeds:
+                    raise RuntimeError('synthetic Playwright failure')
+
+        provider = backend(fixture, tmp_path / 'private/operations.sqlite', ui)
+
+        async def native(before_action):
+            ui._context = Context()
+            await ui.aclose()
+
+        async def forbidden(before_action):
+            pytest.fail('Native action started alongside possibly live browser')
+
+        async def check():
+            pass
+
+        operation = asyncio.create_task(provider._native_action(native, check))
+        await asyncio.wait_for(closing.wait(), timeout=1)
+        operation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(operation, timeout=1)
+
+        async def assert_quarantined():
+            with pytest.raises(FirstBitSessionCleanupUnavailable):
+                await provider._get('$metadata', metadata=True)
+            with pytest.raises(FirstBitSessionCleanupUnavailable):
+                await provider._native_action(forbidden, check)
+            assert requested == []
+
+        await assert_quarantined()
+        allow_close.set()
+        if shutdown_succeeds:
+            await ui.aclose()
+            assert await provider._get('$metadata', metadata=True) == fixture.metadata
+            await provider.aclose()
+        else:
+            with pytest.raises(FirstBitSessionCleanupUnavailable):
+                await ui.aclose()
+            await assert_quarantined()
+            with pytest.raises(FirstBitSessionCleanupUnavailable):
+                await provider.aclose()
+        assert provider._client.is_closed
+
+    asyncio.run(scenario())
 
 
 def test_native_actions_can_outlast_read_timeout_without_duplicate_mutations(tmp_path):

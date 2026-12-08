@@ -1,4 +1,5 @@
 """Native UI boundary tests use synthetic identifiers and never launch a browser."""
+import json
 from uuid import UUID
 import pytest
 from app.domain import BackendFailure
@@ -77,9 +78,11 @@ def test_generation_claim_gates_real_rpc_and_only_unsent_preflight_can_reconnect
     async def scenario():
         ui=FirstBitUI.__new__(FirstBitUI)
         ui._lock=asyncio.Lock();ui._generate_event=asyncio.Event()
+        ui.settings=type('Settings',(),{'base_url':'https://synthetic.invalid/odata/standard.odata/'})()
         selected=[];events=[];clicks=[]
         class Request:
             method='POST'
+            url='https://synthetic.invalid/e1cib/modules/call'
             post_data='{"root":{"name":"GenerateTaxInvoice","param":[undefined]}}'
         class Route:
             request=Request()
@@ -150,13 +153,31 @@ def test_lost_form_context_requires_exact_platform_rejection(change):
     assert native_session_rejected(json.dumps({'exception':node}).encode()) is (change is None)
 
 
-@pytest.mark.parametrize('method,status,lost_form', [('FormPost',200,False),('UnexpectedMutation',200,False),('FormPost',500,False),('ControllerPost',200,False),('ControllerPost',500,False),('ControllerPost',500,True)])
-def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejection(method,status,lost_form,tmp_path):
+@pytest.mark.parametrize('method,status,lost_form,preflight', [
+    ('FormPost',200,False,'orders'),
+    ('UnexpectedMutation',200,False,None),
+    ('FormPost',500,False,'orders'),
+    ('ControllerPost',200,False,'retention'),
+    ('ControllerPost',500,False,'orders'),
+    ('ControllerPost',500,True,'orders'),
+    ('FormPost',200,False,'retention_args'),
+    ('FormPost',200,False,'retention_object_args'),
+    ('FormPost',200,False,'retention_object_marker'),
+    ('FormPost',200,False,'retention_without_marker'),
+    ('FormPost',200,False,'retention_extra_action'),
+    ('FormPost',200,False,'retention_duplicate_name'),
+    ('FormPost',200,False,'retention_wrong_origin'),
+    ('FormPost',200,False,'retention_wrong_publication'),
+    ('FormPost',200,False,'editing_lock'),
+    ('FormPost',200,False,'unknown_lock'),
+])
+def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejection(method,status,lost_form,preflight,tmp_path):
     import asyncio
     import json
     async def scenario():
         ui=FirstBitUI.__new__(FirstBitUI)
         ui._lock=asyncio.Lock()
+        ui.settings=type('Settings',(),{'base_url':'https://synthetic.invalid/accounting/odata/standard.odata/'})()
         events=[]
         rejection={'exception':{'descr':'Session error','#inner':
             '{http://v8.1c.ru/8.2/managed-application/seancecontextexception}SeanceContextException',
@@ -187,8 +208,35 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
             async def abort(self):events.append('abort')
         class ReadRequest:
             method='POST'
-            url='https://synthetic.invalid/e1cib/modules/call'
+            url='https://synthetic.invalid/accounting/e1cib/modules/call'
             post_data='{"root":{"name":"GetCustomerOrdersStatuses"}}'
+        if preflight and preflight.startswith('retention'):
+            ReadRequest.post_data='{"root":{"name":"UseRetentionOnSales","#param":[],"param":[]}}'
+        if preflight=='retention_without_marker':
+            ReadRequest.post_data=ReadRequest.post_data.replace('"#param":[],','')
+        if preflight=='retention_args':
+            ReadRequest.post_data=ReadRequest.post_data.replace('"param":[]','"param":[true]')
+        if preflight=='retention_object_args':
+            ReadRequest.post_data=ReadRequest.post_data.replace('"param":[]','"param":{}')
+        if preflight=='retention_object_marker':
+            ReadRequest.post_data=ReadRequest.post_data.replace('"#param":[]','"#param":{}')
+        if preflight=='retention_extra_action':
+            ReadRequest.post_data=ReadRequest.post_data.replace('"param":[]','"param":[],"private_action":{"name":"controller::write"}')
+        if preflight=='retention_duplicate_name':
+            ReadRequest.post_data=ReadRequest.post_data.replace('"param"','"name":"UnexpectedMutation","param"')
+        if preflight=='retention_wrong_origin':
+            ReadRequest.url=ReadRequest.url.replace('synthetic.invalid','another.invalid')
+        if preflight=='retention_wrong_publication':
+            ReadRequest.url=ReadRequest.url.replace('/accounting/','/another/')
+        if preflight in ('editing_lock', 'unknown_lock'):
+            lock = editing_lock_notice()
+            if preflight == 'unknown_lock':
+                lock['root']['prm']['param'][0]['Property'][1]['Value'] += ' Unknown broker.'
+            else:
+                lock = nested_editing_lock_notice()
+            ReadRequest.url='https://synthetic.invalid/browser/publication/e1cib/logForm'
+            ReadRequest.post_data=json.dumps(lock)
+        blocked_preflight=preflight not in (None,'orders','retention')
         class ReadRoute:
             request=ReadRequest()
             async def continue_(self):events.append('read-preflight')
@@ -197,9 +245,12 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
             async def wait_for(self,**kwargs):pass
             async def click(self):
                 events.append('click')
-                if method in ('FormPost','ControllerPost'):
+                if preflight is not None:
                     await page.handler(ReadRoute())
+                    if 'abort-read' in events and preflight not in ('editing_lock', 'unknown_lock'):return
                 await page.handler(Route())
+                if preflight=='retention':
+                    await page.handler(Route())
         class Page:
             def locator(self,selector):return Control()
             def on(self,event,handler):self.response_handler=handler
@@ -213,11 +264,38 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
         ui.aclose=close;ui._open_document=open_doc;ui._assert_reference=validate
         ui._wait_commands=validate
         ui.root=tmp_path
-        if method in ('FormPost','ControllerPost') and status==200:
+        if preflight in ('editing_lock', 'unknown_lock'):
+            failure = 'firstbit_ui_editing_lock' if preflight == 'editing_lock' else 'firstbit_ui_post_unrecognized_command'
+            with pytest.raises(BackendFailure,match=failure):
+                await ui.post_document('InventoryExpense',UUID(int=1),'SYNTHETIC',validate,
+                                       before_send=claim,on_rejected=rejected)
+            assert events[-3:]==['abort-read','abort','close']
+            assert not ({'claim','dispatch','rejected'} & set(events))
+        elif blocked_preflight:
+            with pytest.raises(BackendFailure,match='firstbit_ui_post_unrecognized_command'):
+                await ui.post_document('InventoryExpense',UUID(int=1),'SYNTHETIC',validate,
+                                       before_send=claim,on_rejected=rejected)
+            assert 'abort-read' in events
+            assert 'read-preflight' not in events and 'claim' not in events and 'dispatch' not in events
+            artifact,=tmp_path.glob('native-post-unrecognized-*.json')
+            diagnostic=artifact.read_text()
+            record=json.loads(diagnostic)
+            assert record['shape']['outer_members']==['root']
+            assert 'private_action' not in diagnostic and 'controller::write' not in diagnostic
+            if preflight=='retention_args':
+                assert record['shape']['parameters']==[
+                    {'member':'#param','kind':'array','count':0},
+                    {'member':'param','kind':'array','count':1},
+                ]
+            if preflight=='retention_without_marker':
+                assert record['shape']['root_members']==['name','param']
+        elif method in ('FormPost','ControllerPost') and status==200:
             await ui.post_document('InventoryExpense',UUID(int=1),'SYNTHETIC',validate,
                                    before_send=claim,on_rejected=rejected)
             assert events.index('validate')<events.index('open')<events.index('claim')<events.index('dispatch')
             assert events.index('read-preflight')<events.index('claim')
+            assert events.count('claim')==events.count('dispatch')==1
+            if preflight=='retention':assert events.count('abort')==1
             assert 'rejected' not in events
         elif method in ('FormPost','ControllerPost'):
             with pytest.raises(BackendFailure):
@@ -354,3 +432,62 @@ def test_each_native_session_has_clean_private_profile_and_cleanup_is_owned(tmp_
             assert not paths[-1].exists()
         assert paths[0]!=paths[1] and (old/'unrelated.txt').read_text()=='synthetic old profile'
     asyncio.run(scenario())
+
+
+def editing_lock_notice():
+    return {'root': {'id': 'synthetic-form', 'prm': {'param': [{'Property': [
+        {'name': 'Title', 'Value': 'Cannot start editing'},
+        {'name': 'ErrorMessage', 'Value':
+            'You are editing this data in another session. Would you like to start editing anyway? '
+            '(you will not be able to finish editing in another session)'},
+        {'name': 'FormPresentation', 'Value': 'Synthetic document'},
+        {'name': 'FormURL', 'Value': 'synthetic-form-url'},
+    ]}]}}}
+
+
+def nested_editing_lock_notice():
+    properties = editing_lock_notice()['root']['prm']['param'][0]['Property']
+    fields = [{'name': prop['name'], 'val': prop['Value'], 'metadata': 1} for prop in properties]
+    fields[0]['val'] = ' Cannot\tstart editing '
+    fields[1]['val'] = fields[1]['val'].replace('session. Would', 'session.\r\nWould')
+    root = {f'synthetic-{index}': index for index in range(8)}
+    root['event'] = {'context': [{'prm': {'param': [{'Property': fields}]}}]}
+    return {'root': root}
+
+
+@pytest.mark.parametrize('change', ['none', 'nested_path_prefix', 'other_origin', 'other_scheme', 'other_method',
+                                   'extra_command', 'generic_envelope', 'action_envelope', 'other_name',
+                                   'other_message', 'repeated_field', 'duplicate_json', 'nonfinite'])
+def test_native_editing_lock_requires_exact_same_origin_native_notice(change):
+    from app.firstbit_ui import native_editing_lock
+    publication = 'https://synthetic.invalid/accounting/'
+    url = publication + 'e1cib/logForm?form=synthetic'
+    notice = editing_lock_notice()
+    properties = notice['root']['prm']['param'][0]['Property']
+    if change == 'other_origin':
+        url = url.replace('synthetic.invalid', 'elsewhere.invalid')
+    elif change == 'other_scheme':
+        url = url.replace('https:', 'http:')
+    elif change == 'nested_path_prefix':
+        notice = nested_editing_lock_notice()
+        url = url.replace('/accounting/', '/browser/publication/')
+    elif change == 'other_method':
+        url = url.replace('/e1cib/logForm', '/logForm')
+    elif change == 'extra_command':
+        properties.append({'name': 'WriteMode', 'Value': 'Posting'})
+    elif change == 'generic_envelope':
+        notice['root']['generic'] = {'operation': 'controller::write'}
+    elif change == 'action_envelope':
+        notice['root']['action'] = {'operation': 'controller::write'}
+    elif change == 'other_name':
+        properties.append({'name': 'Lookup', 'Value': 'extra'})
+    elif change == 'other_message':
+        properties[1]['Value'] += ' Unknown broker.'
+    elif change == 'repeated_field':
+        properties.append(properties[0])
+    elif change == 'nonfinite':
+        notice['root']['extra'] = float('nan')
+    raw = json.dumps(notice)
+    if change == 'duplicate_json':
+        raw = raw.replace('"prm":', '"prm": {}, "prm":')
+    assert native_editing_lock(raw, url, publication + 'odata/standard.odata/') is (change in ('none', 'nested_path_prefix'))

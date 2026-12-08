@@ -26,6 +26,7 @@ class InvoiceBuilder(StrictModel):
     catalog: InvoiceCatalog
     expires_at: float
     client_id: str | None = None
+    separate_invoice: bool = False
     preview_failed: bool = False
     page: int = 0
     view: Literal['home', 'all', 'search'] = 'home'

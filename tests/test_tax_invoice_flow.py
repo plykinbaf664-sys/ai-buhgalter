@@ -13,13 +13,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
-from app.bot import Bot
+from app.bot import Bot, DraftContext
 from app.main import create_app
-from app.domain import (Invoice, InvoiceConflict, TaxInvoicePdf, TaxPdfProvenance,
+from app.domain import (BackendFailure, Invoice, InvoiceConflict, TaxInvoicePdf, TaxPdfProvenance,
                         TaxInvoice, TaxInvoiceReference, TaxOperationState, WorkflowFailure, WritesDisabled,
                         InvoiceCommand, UserProblem, OperationState, SourceMarkedForDeletion, ReadbackMismatch)
 from app.fake_onec import FakeOneC
 from app.operations import OperationJournal, MutationUncertain, JournalUnavailable
+from app.intent import InvoiceDraft
 from app.parser import parse_command
 from app.service import InvoiceService
 from app.telegram_models import CallbackQuery
@@ -440,20 +441,236 @@ def test_deferred_confirmation_recovers_pdf_without_recreating_documents(tmp_pat
         bot.defer_financial = True
         bot._completion_retry_delay = 0
         assert client.post('/telegram/webhook', json=update(1, TEXT)).status_code == 200
-        token = bot.pending[123].token
-        confirm = update(2, '/confirm ' + token)
+        pending = bot.pending[123]
+        operation_id = pending.prepared.operation_id
+        confirm = update(2, '/confirm ' + pending.token)
         assert client.post('/telegram/webhook', json=confirm).status_code == 200
-        operation_id = next(iter(bot._completion_tasks))
-        for _ in range(200):
-            if backend.journal.delivery_status(operation_id, 123) == 'delivered':
-                break
-            time.sleep(.02)
+
+        async def wait_for_completion():
+            task = bot._completion_tasks.get(operation_id)
+            if task is not None:
+                await asyncio.wait_for(task, timeout=5)
+
+        client.portal.call(wait_for_completion)
         assert backend.journal.delivery_status(operation_id, 123) == 'delivered'
         assert client.post('/telegram/webhook', json=confirm).status_code == 200
         assert client.post('/telegram/webhook', json=update(3, '/retry')).status_code == 200
     assert backend.creates == backend.generates == 1
     assert backend.prints == expected_prints
     assert sent.count('sendDocument') == 1
+
+
+@pytest.mark.parametrize('terminal', [None, 'unknown', 'deleted', 'mismatched', 'unrecognized', 'session'])
+def test_confirmed_draft_automatic_recovery_after_restart(tmp_path, monkeypatch, terminal):
+    path = tmp_path / 'private/operations.sqlite'
+    backend = SyntheticTaxProvider(store(path), generated_posted=False)
+    backend.posting_send_claimed_at_dispatch = True
+    ensure_posted = backend.ensure_posted
+    read_operation = backend.read_operation
+    attempts = []
+    reads = []
+    sent = []
+
+    async def read(basis, operation_id):
+        reads.append(operation_id)
+        if len(attempts) >= 2:
+            if terminal == 'unknown':
+                return OperationState(operation_id=operation_id, status='unknown')
+            if terminal == 'deleted':
+                raise SourceMarkedForDeletion()
+            if terminal == 'mismatched':
+                raise ReadbackMismatch()
+        return await read_operation(basis, operation_id)
+
+    async def post(basis, invoice, operation_id):
+        attempts.append((operation_id, invoice.document_id))
+        if len(attempts) == 2 and terminal == 'unrecognized':
+            raise BackendFailure('firstbit_ui_post_unrecognized_command')
+        if len(attempts) == 2 and terminal == 'session':
+            raise BackendFailure('firstbit_ui_preflight_unavailable')
+        if len(attempts) <= 4:
+            raise BackendFailure('firstbit_ui_editing_lock')
+        return await ensure_posted(basis, invoice, operation_id)
+
+    class TelegramRecorder:
+        async def send_text(self, uid, text, markup=None):
+            sent.append(text)
+
+        async def send_pdf(self, uid, content, **kwargs):
+            sent.append(content)
+
+    monkeypatch.setattr(backend, 'read_operation', read)
+    monkeypatch.setattr(backend, 'ensure_posted', post)
+
+    async def scenario():
+        prepared = await prepare(backend)
+        with pytest.raises(WorkflowFailure, match='editing_lock'):
+            await service(backend).execute(prepared, 'confirmed-before-restart', 123)
+        stored = backend.journal.get(prepared.operation_id)
+        assert stored.phase == 'post_started' and stored.invoice is not None and not stored.invoice.posted
+        backend.journal = store(path, create=False)
+        bot = Bot(service(backend), TelegramRecorder(), None, defer_financial=True)
+        bot._completion_retry_delay = 0
+        await bot.resume_pending()
+        task = bot._completion_tasks[prepared.operation_id]
+        assert not bot._queue_completion(123, prepared)
+        await asyncio.wait_for(task, timeout=5)
+        assert len(reads) >= len(attempts) and set(reads) == {prepared.operation_id}
+        assert set(attempts) == {(prepared.operation_id, stored.invoice.document_id)}
+        if terminal in (None, 'session'):
+            assert len(attempts) == 5 and backend.source_posts == backend.generates == backend.tax_posts == 1
+            assert backend.journal.delivery_status(prepared.operation_id, 123) == 'delivered'
+            assert sent.count(PDF) == 1
+            notification = 'другой сессией' if terminal is None else 'временно недоступна'
+            assert sum(notification in text for text in sent if isinstance(text, str)) == 1
+        else:
+            assert len(attempts) == 2 and backend.source_posts == backend.generates == backend.tax_posts == 0
+            assert backend.journal.delivery_status(prepared.operation_id, 123) == 'ready'
+            assert PDF not in sent
+        assert backend.creates == 1
+
+    asyncio.run(scenario())
+
+
+def test_company_date_request_surfaces_confirmed_draft_before_catalog(tmp_path, monkeypatch):
+    backend = SyntheticTaxProvider(store(tmp_path / 'private/operations.sqlite'))
+
+    async def forbidden_catalog(*args):
+        pytest.fail('A matching confirmed draft should be surfaced before opening the catalog')
+
+    monkeypatch.setattr(backend, 'invoice_catalog', forbidden_catalog, raising=False)
+
+    async def scenario():
+        frozen = await prepare(backend)
+        backend.journal.reserve(frozen, 123)
+        backend.journal.claim_mutation(frozen.operation_id, 'create')
+        backend.journal.observe(frozen.operation_id, await backend.ensure_draft(frozen.basis, frozen.operation_id))
+        bot = Bot(service(backend), None, None, defer_financial=True)
+        queued = []
+        monkeypatch.setattr(bot, '_queue_completion', lambda uid, item: queued.append((uid, item)))
+        command = InvoiceCommand(client=parse_command(TEXT).client, invoice_date=frozen.preview.invoice_date)
+        bot.contexts[123] = DraftContext(draft=InvoiceDraft.from_command(command))
+        prompt = await bot.prepare_command(123, command, 'repeat-company-date')
+        assert 'создан как черновик' in prompt.text
+        assert queued == [(123, frozen)]
+        assert 123 not in bot.pending and 123 not in bot.builders
+        assert backend.creates == 1
+
+    asyncio.run(scenario())
+
+
+def test_automatic_completions_serialize_provider_attempts_and_release_before_backoff(tmp_path, monkeypatch):
+    backend = SyntheticTaxProvider(store(tmp_path / 'private/operations.sqlite'))
+
+    async def scenario():
+        first = await prepare(backend)
+        second = first.model_copy(update={'basis': first.basis.model_copy(update={'operation_nonce': uuid4()})})
+        for prepared in (first, second):
+            backend.journal.reserve(prepared, 123)
+        bot = Bot(service(backend), None, None, defer_financial=True)
+        bot._completion_retry_delay = 60
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        second_started = asyncio.Event()
+
+        async def handle(actor, receipt, request_id, *, background_attempt):
+            if receipt.prepared == first:
+                first_started.set()
+                await release_first.wait()
+                receipt.failure_stage = 'editing_lock'
+            else:
+                second_started.set()
+
+        async def unexpected_read(*args):
+            pytest.fail('A manual recovery of an active job must not interrupt its native session')
+
+        monkeypatch.setattr(bot, 'handle', handle)
+        monkeypatch.setattr(bot.service, '_read_state', unexpected_read)
+        bot._queue_completion(123, first)
+        await asyncio.wait_for(first_started.wait(), timeout=2)
+        assert await asyncio.wait_for(bot._choose_recovery(123, first.operation_id[:16]), timeout=2) == first
+        bot._queue_completion(123, second)
+        await asyncio.sleep(0)
+        assert not second_started.is_set()
+        choice = await asyncio.wait_for(bot._retry_choice(123), timeout=2)
+        assert len(choice.reply_markup.inline_keyboard) == 2
+        release_first.set()
+        await asyncio.wait_for(second_started.wait(), timeout=2)
+        assert first.operation_id in bot._completion_tasks
+        await bot.stop_completions()
+        assert not bot._completion_tasks
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('variant', ['same', 'catalog', 'posted', 'reserved', 'create_started', 'sending',
+                                     'separate', 'different', 'ambiguous'])
+def test_v2_repeated_snapshot_reuses_only_exact_confirmed_operation(tmp_path, monkeypatch, variant):
+    backend = SyntheticTaxProvider(store(tmp_path / 'private/operations.sqlite'))
+    uid = 123
+    command = parse_command(TEXT)
+
+    async def scenario():
+        prepared = await prepare(backend)
+        request = command
+        if variant == 'catalog':
+            request = command.model_copy(update={'catalog_pricing': True})
+            prepared = prepared.model_copy(update={'request': prepared.request.model_copy(update={'catalog_pricing': True})})
+        frozen = prepared.model_copy(update={'basis': prepared.basis.model_copy(update={'operation_nonce': uuid4()})})
+        for item in (frozen, prepared) if variant == 'ambiguous' else (frozen,):
+            backend.journal.reserve(item, uid)
+            if variant == 'reserved':
+                continue
+            if variant == 'sending':
+                await service(backend).execute(item, 'confirm-before-lost-delivery', uid)
+                assert backend.journal.claim_delivery(item.operation_id, uid)
+                continue
+            backend.journal.claim_mutation(item.operation_id, 'create')
+            if variant == 'create_started':
+                backend.journal.claim_provider_request(item.operation_id, 'create')
+                continue
+            invoice = await backend.ensure_draft(item.basis, item.operation_id)
+            backend.journal.observe(item.operation_id, invoice)
+            if variant == 'posted':
+                backend.journal.claim_mutation(item.operation_id, 'post')
+                backend.journal.observe(item.operation_id, await backend.ensure_posted(item.basis, invoice, item.operation_id))
+        bot = Bot(service(backend), None, None, defer_financial=True)
+        queued = []
+        monkeypatch.setattr(bot, '_queue_completion', lambda owner, item: queued.append((owner, item)))
+        if variant == 'sending':
+            async def unexpected_read(*args):
+                pytest.fail('An uncertain Telegram delivery must not resume the provider operation')
+
+            monkeypatch.setattr(bot.service, '_read_state', unexpected_read)
+            retry = await bot._retry_choice(uid)
+            assert 'Доставка PDF могла завершиться' in retry.text and retry.reply_markup is None
+            assert frozen.operation_id in bot.recoveries[uid]
+            with pytest.raises(UserProblem, match='Доставка PDF могла завершиться'):
+                await bot._choose_recovery(uid, frozen.operation_id[:16])
+            assert frozen.operation_id in bot.recoveries[uid]
+        bot.contexts[uid] = DraftContext(draft=InvoiceDraft.from_command(command), separate_invoice=variant == 'separate')
+        proposed = prepared.model_copy(update={'basis': prepared.basis.model_copy(update={'operation_nonce': uuid4()})})
+        if variant == 'different':
+            proposed = proposed.model_copy(update={'basis': proposed.basis.model_copy(update={'revision': 'different'})})
+        prompt = bot.show_preview(uid, proposed, request)
+        assert backend.journal.get(proposed.operation_id) is None
+        if variant in ('same', 'catalog', 'posted', 'reserved', 'create_started'):
+            assert queued == [(uid, frozen)] and uid not in bot.pending
+            assert 'автоматически' in prompt.text
+            if variant == 'create_started':
+                with pytest.raises(WorkflowFailure, match='reconcile'):
+                    await service(backend).execute(frozen, 'uncertain-create', uid, resume_confirmed=True)
+                assert backend.creates == 0
+        elif variant == 'ambiguous':
+            assert not queued and uid not in bot.pending
+            assert len(prompt.reply_markup.inline_keyboard) == 2
+        elif variant == 'sending':
+            assert not queued and uid not in bot.pending and prompt.reply_markup is None
+            assert 'Доставка PDF могла завершиться' in prompt.text
+        else:
+            assert not queued and bot.pending[uid].prepared == proposed
+
+    asyncio.run(scenario())
 
 
 def test_failed_preconfirmation_read_keeps_preview_without_phantom_recovery(tmp_path, monkeypatch):

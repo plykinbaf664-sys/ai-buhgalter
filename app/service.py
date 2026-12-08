@@ -13,6 +13,9 @@ from app.domain import (BackendFailure, BillingBasis, ClientCandidate, ClientCan
                         WorkflowFailure, WritesDisabled, TaxInvoice, TaxInvoiceReference, TaxInvoicePdf, TaxOperationState)
 from app.operations import MutationUncertain, OperationJournal
 
+EDITING_LOCK = 'firstbit_ui_editing_lock'
+PREFLIGHT_UNAVAILABLE = 'firstbit_ui_preflight_unavailable'
+
 logger = logging.getLogger("invoices")
 FIRSTBIT_SCHEMA_ERRORS = frozenset({"firstbit_schema_mismatch", "firstbit_write_schema_mismatch",
                                     "firstbit_tax_schema_mismatch", "firstbit_registration_schema_mismatch",
@@ -53,7 +56,8 @@ def safe_backend_error(exc: Exception) -> str:
                     'firstbit_history_scope',
                     'firstbit_post_uncertain', 'firstbit_tax_post_uncertain',
                     'firstbit_ui_post_not_submitted', 'firstbit_ui_post_not_acknowledged',
-                    'firstbit_ui_post_unrecognized_command',
+                    'firstbit_ui_post_unrecognized_command', 'firstbit_ui_cleanup_unavailable',
+                    'firstbit_ui_generate_unrecognized_command', EDITING_LOCK, PREFLIGHT_UNAVAILABLE,
                     'firstbit_ui_login_timeout', 'firstbit_ui_command_not_ready',
                     'firstbit_ui_print_schema', 'firstbit_native_pdf_size',
                     'firstbit_native_pdf_signature', 'firstbit_native_pdf_provenance_mismatch'}:
@@ -343,7 +347,7 @@ class InvoiceService:
     def _check_invoice(invoice: Invoice, prepared: PreparedInvoice) -> Invoice:
         invoice = Invoice.model_validate(invoice)
         if invoice.client_id != prepared.request.client_id or invoice.basis_key != prepared.basis.key:
-            raise ValueError("Document does not belong to resolved operation")
+            raise InvoiceConflict()
         if invoice.preview_digest != prepared.preview.digest:
             raise InvoiceConflict()
         return invoice
@@ -352,7 +356,7 @@ class InvoiceService:
         state = OperationState.model_validate(await asyncio.wait_for(
             self.onec.read_operation(prepared.basis, prepared.operation_id), self.timeout))
         if state.operation_id != prepared.operation_id:
-            raise ValueError("Wrong operation returned")
+            raise InvoiceConflict()
         if state.invoice is not None:
             self._check_invoice(state.invoice, prepared)
         return state
@@ -453,6 +457,8 @@ class InvoiceService:
             return InvoiceResult(invoice=source, tax_invoice=tax, pdf=pdf)
         except SourceMarkedForDeletion:
             raise WorkflowFailure('source_deleted', source.document_id, operation_id, 'unknown') from None
+        except InvoiceConflict:
+            raise WorkflowFailure('readback_mismatch', source.document_id, operation_id, 'unknown') from None
         except WorkflowFailure:
             raise
         except MutationUncertain:
@@ -478,9 +484,16 @@ class InvoiceService:
             event(request_id=request_id, user_id=user_id, stage=stage, status=known_state,
                   operation_id=operation_id, document_id=source.document_id, error=code)
             failure_stage = "schema" if code in FIRSTBIT_SCHEMA_ERRORS else stage
+            if code == EDITING_LOCK and known_state != 'unknown':
+                failure_stage = 'editing_lock'
+            elif code == PREFLIGHT_UNAVAILABLE and known_state != 'unknown':
+                failure_stage = 'native_preflight_unavailable'
+            elif code in ('firstbit_ui_post_unrecognized_command', 'firstbit_ui_generate_unrecognized_command'):
+                failure_stage = 'native_preflight_blocked'
             raise WorkflowFailure(failure_stage, source.document_id, operation_id, known_state) from None
 
-    async def execute(self, prepared: PreparedInvoice, request_id: str, user_id: int) -> InvoiceResult:
+    async def execute(self, prepared: PreparedInvoice, request_id: str, user_id: int, *,
+                      resume_confirmed: bool = False) -> InvoiceResult:
         prepared = PreparedInvoice.model_validate(prepared)
         stage, document_id, known_state = "reconcile", None, "unknown"
         operation_id = prepared.operation_id
@@ -493,7 +506,11 @@ class InvoiceService:
                         or getattr(self.onec, 'posting_enabled', True) is False
                         or any(not callable(getattr(self.onec, name, None)) for name in hooks)):
                     raise WritesDisabled()
-            if self.journal is not None:
+            if resume_confirmed:
+                owned = self.journal.get_for_user(operation_id, user_id) if self.journal is not None else None
+                if owned is None or owned[0].prepared != prepared or owned[1] != 'ready':
+                    raise WorkflowFailure("reconcile", None, operation_id)
+            elif self.journal is not None:
                 # This path is entered only after confirmation. Persist the exact
                 # frozen request before any possible external mutation.
                 self.journal.reserve(prepared, user_id)
@@ -502,6 +519,8 @@ class InvoiceService:
             event(request_id=request_id, user_id=user_id, stage=stage, status=known_state,
                   operation_id=operation_id)
             if known_state == "unknown":
+                raise WorkflowFailure(stage, None, operation_id)
+            if resume_confirmed and known_state == "not_started" and owned[0].phase != 'reserved':
                 raise WorkflowFailure(stage, None, operation_id)
             invoice = state.invoice
             if self.journal is not None and invoice is not None:
@@ -555,7 +574,7 @@ class InvoiceService:
             return InvoiceResult(invoice=invoice, pdf=pdf)
         except SourceMarkedForDeletion:
             raise WorkflowFailure('source_deleted', document_id, operation_id, 'unknown') from None
-        except ReadbackMismatch:
+        except InvoiceConflict:
             event(request_id=request_id, user_id=user_id, stage='readback_mismatch', status='blocked',
                   operation_id=operation_id, document_id=document_id, error='ReadbackMismatch')
             raise WorkflowFailure('readback_mismatch', document_id, operation_id, 'unknown') from None
@@ -595,4 +614,10 @@ class InvoiceService:
             failure_stage = "stale" if isinstance(exc, StaleBasis) else stage
             if code in FIRSTBIT_SCHEMA_ERRORS:
                 failure_stage = "schema"
+            elif code == EDITING_LOCK and stage == 'post' and known_state in ('draft', 'posted'):
+                failure_stage = 'editing_lock'
+            elif code == PREFLIGHT_UNAVAILABLE and stage == 'post' and known_state in ('draft', 'posted'):
+                failure_stage = 'native_preflight_unavailable'
+            elif code == 'firstbit_ui_post_unrecognized_command':
+                failure_stage = 'native_preflight_blocked'
             raise WorkflowFailure(failure_stage, document_id, operation_id, known_state) from None

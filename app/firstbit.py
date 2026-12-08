@@ -215,14 +215,20 @@ def fields(model):
     return tuple(model.model_fields)
 
 
+class FirstBitSessionCleanupUnavailable(BackendFailure):
+    def __init__(self):
+        super().__init__('firstbit_ui_cleanup_unavailable')
+
+
 class FirstBit:
     is_fake = False
     preview_only = True
+    _client_type = httpx.AsyncClient
 
     def __init__(self, settings: FirstBitSettings, *, transport: httpx.AsyncBaseTransport | None = None):
         self.settings = FirstBitSettings.model_validate(settings)
         disable_wire_logs()
-        self._client = httpx.AsyncClient(
+        self._client = self._client_type(
             auth=httpx.BasicAuth(settings.username.get_secret_value(), settings.password.get_secret_value()),
             transport=transport, timeout=httpx.Timeout(10, connect=3), verify=True,
             follow_redirects=False, trust_env=False,
@@ -256,6 +262,8 @@ class FirstBit:
             code = exc.code if exc.code in {"timeout", "http_error", "response_too_large",
                 *(f"http_{status}" for status in range(100, 600))} else "invalid_response"
             raise BackendFailure("firstbit_get_failed_" + code) from None
+        except FirstBitSessionCleanupUnavailable:
+            raise
         except Exception:
             raise BackendFailure("firstbit_get_failed") from None
 

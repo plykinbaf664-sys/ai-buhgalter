@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 import hmac
 import inspect
 from decimal import Decimal
@@ -10,7 +11,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.ai import CommandInterpreter
-from app.domain import (BackendFailure, ClientCandidate, ClientCandidates, ClientChoiceRequired, InvoiceCommand, PreparedInvoice, ResolvedClient,
+from app.domain import (BackendFailure, ClientCandidate, ClientCandidates, ClientChoiceRequired, InvoiceCommand, OperationState,
+                        PreparedInvoice, ResolvedClient,
                         ServiceCandidates, ServiceChoiceRequired,
                         InitialQuantityRequired, SourceMarkedForDeletion, ReadbackMismatch,
                         Label, PreviewLineOrigin, ServiceProblem, ServiceSelection, StrictModel, UserProblem, WorkflowFailure)
@@ -24,11 +26,19 @@ from app.intent import (InvoiceDraft, InvoiceIntent, IntentPreviewChange, apply_
 from app.domain import PreviewTaxRequest
 from app.numbers import explicit_decimal, explicit_tax_rate
 from app.language import explicit_line_target, normalize_request_text, company_search_phrase, service_refinement_phrase
+from app.operations import StoredOperation
 from app.presentation import message_chunks, preview_text
 from app.parser import HELP
 from app.invoice_builder import InvoiceBuilder, InvoiceCatalog, visible_services
 from app.builder_store import BuilderStore
 from app.domain import PreviewLineOverride
+
+
+_COMPLETION_RETRY_STAGES = frozenset({'post', 'tax_generate', 'tax_post', 'tax_refresh', 'tax_pdf'})
+_PREFLIGHT_WAIT_STAGES = frozenset({'editing_lock', 'native_preflight_unavailable'})
+_UNCERTAIN_PDF_DELIVERY = "Доставка PDF могла завершиться; проверьте чат. Автоматически повторять отправку нельзя."
+_SEPARATE_INVOICE = re.compile(r"\b(?:(?:отдельный|другой|ещ[её]\s+один)\s+сч[её]т|"
+                               r"(?:separate|another)\s+invoice)\b", re.I)
 
 
 class Receipt(BaseModel):
@@ -42,6 +52,7 @@ class Receipt(BaseModel):
     response_sent: int = 0
     progress_sent: bool = False
     failure_stage: str | None = None
+    failure_state: str | None = None
 
 
 class Pending(StrictModel):
@@ -56,6 +67,7 @@ class PendingClientChoice(StrictModel):
     draft: InvoiceDraft | None = None
     choices: ClientCandidates
     expires_at: float
+    separate_invoice: bool = False
 
     @model_validator(mode="after")
     def one_request(self):
@@ -113,6 +125,7 @@ class DraftContext(StrictModel):
     selected_client_id: str | None = Field(default=None, min_length=1, max_length=200)
     supplier_review: SupplierReviewScope | None = None
     require_client_choice: bool = False
+    separate_invoice: bool = False
     selected_service_ids: dict[int, str] = Field(default_factory=dict)
     line_ids: tuple[str, ...] = Field(default=(), max_length=20)
     line_origins: dict[str, PreviewLineOrigin] = Field(default_factory=dict)
@@ -124,13 +137,19 @@ class DeliveredInvoice(StrictModel):
 
 
 def failure_text(exc: WorkflowFailure) -> str:
+    if exc.stage == 'native_preflight_blocked':
+        return "1С вернула неподтверждённую команду перед записью. Продолжение остановлено до проверки оператором."
+    if exc.stage == 'editing_lock':
+        return "Подтверждённый счёт занят другой сессией 1С. Продолжить можно после освобождения документа."
+    if exc.stage == 'native_preflight_unavailable':
+        return "Форма подтверждённого счёта в 1С временно недоступна."
     if exc.stage == 'readback_mismatch':
         return ("Invoice найден в 1С, но 1С изменила поля подтверждённого счёта при создании. "
                 "Проводить его и создавать Tax Invoice автоматически нельзя. "
                 "Этот документ требует проверки бухгалтером в 1С; новый счёт можно подготовить отдельно.")
     if exc.stage == 'source_deleted':
         return ("Этот ранее созданный Invoice помечен на удаление в 1С, поэтому его Tax Invoice завершить нельзя. "
-                "Для нового счёта отправьте обычный запрос и подтвердите новый preview. "
+                "Чтобы создать другой счёт на ту же дату, явно попросите отдельный счёт и подтвердите новый preview. "
                 "Если восстановите прежний Invoice в 1С, его можно продолжить через /retry.")
     if exc.stage == 'tax_pdf':
         return ("Invoice и Tax Invoice уже проведены в 1С. Штатный PDF пока не получен. "
@@ -165,6 +184,7 @@ class Bot:
         self.speech = speech
         self.defer_financial = defer_financial
         self._completion_tasks: dict[str, asyncio.Task] = {}
+        self._completion_lock = asyncio.Lock()
         self._completion_retry_delay = 30
         # Confirmation tokens stay process-local. Catalogue input can checkpoint
         # beside the private financial journal without granting write permission.
@@ -210,12 +230,19 @@ class Bot:
         actor = Message.model_validate({"message_id": 1, "from": {"id": uid, "is_bot": False},
                                         "chat": {"id": uid, "type": "private"}, "text": "/retry"})
         updates = asyncio.create_task(self._completion_updates(uid, operation_id))
+        journal = self.service.journal
+        attempt = 0
+        delay = self._completion_retry_delay
         try:
-            for attempt in range(2):
+            while True:
                 receipt = Receipt(fingerprint="0" * 64, prepared=prepared, progress_sent=True)
                 try:
-                    await self.handle(actor, receipt, f"completion-{operation_id[:16]}-{attempt}",
-                                      background_attempt=attempt)
+                    # OData reconciliation for another job can invalidate an active native form.
+                    async with self._completion_lock:
+                        if journal.delivery_status(operation_id, uid) != 'ready':
+                            return
+                        await self.handle(actor, receipt, f"completion-{operation_id[:16]}-{attempt}",
+                                          background_attempt=attempt)
                 except Exception as exc:
                     event(request_id='completion', user_id=uid, stage='background', status='error',
                           operation_id=operation_id, error=safe_backend_error(exc))
@@ -226,16 +253,15 @@ class Bot:
                                 'проверю эту же операцию после перезапуска или по команде /retry.')
                     except Exception:
                         pass
-                status = self.service.journal.delivery_status(operation_id, uid)
-                if status != 'ready':
-                    return  # delivered, finalized, or uncertain Telegram delivery
-                stored = self.service.journal.get(operation_id)
-                if (stored is None or stored.pdf is not None or receipt.failure_stage not in {
-                        'resolve', 'reconcile', 'create', 'post', 'tax_reconcile',
-                        'tax_generate', 'tax_post', 'tax_refresh', 'tax_pdf'}):
-                    return
-                if attempt == 0:
+                if receipt.failure_stage in _PREFLIGHT_WAIT_STAGES:
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 300)
+                elif (attempt == 0 and receipt.failure_stage in _COMPLETION_RETRY_STAGES
+                      and receipt.failure_state in ('draft', 'posted')):
                     await asyncio.sleep(self._completion_retry_delay)
+                else:
+                    return
+                attempt += 1
         finally:
             updates.cancel()
             try:
@@ -276,9 +302,10 @@ class Bot:
                 if self.service.journal.delivery_status(prepared.operation_id, uid) != 'ready':
                     continue
                 try:
-                    state = await self.service._read_state(prepared)
+                    async with self._completion_lock:
+                        state = await self.service._read_state(prepared)
                 except Exception:
-                    continue  # deleted/uncertain source: no autonomous mutation
+                    continue
                 if state.status != 'unknown':
                     self._queue_completion(uid, prepared)
 
@@ -308,6 +335,16 @@ class Bot:
             return self.contexts.pop(uid)
         return None
 
+    async def _read_state_for_recovery(self, prepared: PreparedInvoice) -> OperationState | None:
+        if not self.defer_financial:
+            return await self.service._read_state(prepared)
+        if prepared.operation_id in self._completion_tasks:
+            return None
+        async with self._completion_lock:
+            if prepared.operation_id in self._completion_tasks:
+                return None
+            return await self.service._read_state(prepared)
+
     async def _choose_recovery(self, uid: int, prefix: str) -> PreparedInvoice:
         matches = [item for key, item in self.recoveries.get(uid, {}).items() if key.startswith(prefix)]
         if len(matches) != 1:
@@ -316,21 +353,22 @@ class Bot:
         journal = self.service.journal
         if journal is not None:
             owned = journal.get_for_user(prepared.operation_id, uid)
+            if owned is not None and owned[1] == 'sending':
+                raise UserProblem(_UNCERTAIN_PDF_DELIVERY)
             if owned is None or owned[1] != 'ready':
                 self._forget_recovery(uid, prepared.operation_id)
                 raise UserProblem("Эта операция уже завершена или доставка PDF требует отдельной проверки чата.")
         try:
-            state = await self.service._read_state(prepared)
+            state = await self._read_state_for_recovery(prepared)
         except SourceMarkedForDeletion:
-            self._forget_recovery(uid, prepared.operation_id)
-            raise UserProblem("Ранее созданный Invoice удалён в 1С. Новый счёт можно сформировать обычным запросом.") from None
+            raise UserProblem("Ранее созданный Invoice удалён в 1С. Для новой операции на ту же дату попросите отдельный счёт.") from None
         except ReadbackMismatch:
             raise UserProblem("Invoice найден, но его учётные поля изменились при записи в 1С. "
                 "Автоматическое проведение остановлено; новый счёт можно подготовить отдельно.") from None
         except Exception:
             raise UserProblem("1С пока не ответила на сверку этого счёта. Новый счёт можно подготовить отдельно; "
                 "эту операцию проверю после восстановления связи.") from None
-        if state.status == 'unknown':
+        if state is not None and state.status == 'unknown':
             raise UserProblem("Результат прежней записи ещё нельзя доказать по данным 1С. "
                 "Новый счёт можно подготовить отдельно; повторно создавать прежний документ нельзя.")
         return prepared
@@ -357,16 +395,21 @@ class Bot:
         available = []
         removed = 0
         unavailable = 0
+        uncertain_delivery = False
         for prepared in tuple(items.values()):
             owned = self.service.journal.get_for_user(prepared.operation_id, uid)
             if owned is None:
+                self._forget_recovery(uid, prepared.operation_id)
                 continue
             stored, delivery = owned
+            if delivery == 'sending':
+                uncertain_delivery = True
+                continue
             if delivery != 'ready':
                 self._forget_recovery(uid, prepared.operation_id)
-                continue  # Delivered or Telegram acknowledgement is uncertain.
+                continue
             try:
-                state = await self.service._read_state(prepared)
+                state = await self._read_state_for_recovery(prepared)
             except SourceMarkedForDeletion:
                 removed += 1
                 continue
@@ -376,7 +419,7 @@ class Bot:
             except Exception:
                 unavailable += 1
                 continue
-            if state.status == 'unknown':
+            if state is not None and state.status == 'unknown':
                 unavailable += 1
                 continue
             available.append((prepared, stored, state))
@@ -389,36 +432,44 @@ class Bot:
             return available[0][0]
         for number, (prepared, stored, state) in enumerate(available, 1):
             invoice = stored.invoice
-            status = ('Invoice проведён; завершаю Tax Invoice/PDF' if state is not None and state.status == 'posted'
-                      else 'Invoice создан; проверю проведение' if state is not None and state.status == 'draft'
+            status = ('счёт уже обрабатывается' if state is None
+                      else 'Invoice проведён; завершаю Tax Invoice/PDF' if state.status == 'posted'
+                      else 'Invoice создан; проверю проведение' if state.status == 'draft'
                       else 'проверю состояние в 1С')
             label = f"{prepared.preview.recipient.name} — {prepared.preview.invoice_date:%d.%m.%Y}"
             rows.append(f"{number}. {label}; " + (f"Invoice №{invoice.number}; " if invoice and invoice.number else "") + status)
             buttons.append([InlineButton(text=f"Получить PDF: вариант {number}",
                 callback_data=f"recovery:{prepared.operation_id[:16]}")])
         if not buttons:
+            if uncertain_delivery:
+                return ConfirmationPrompt(text=_UNCERTAIN_PDF_DELIVERY)
             return ConfirmationPrompt(text=("Прежняя операция сейчас не подтверждена чтением 1С; повторную запись не запускаю. "
                 "Новый счёт можно сформировать отдельно." if unavailable else
-                "Ранее созданный Invoice удалён в 1С. Новый счёт можно сформировать обычным запросом."
+                "Ранее созданный Invoice удалён в 1С. Для новой операции на ту же дату попросите отдельный счёт."
                 if removed else "Незавершённых операций для продолжения нет."))
         return ConfirmationPrompt(text="\n".join(rows),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
-    def _existing_operation_prompt(self, uid: int, prepared: PreparedInvoice) -> ConfirmationPrompt | None:
+    def _existing_operation_prompt(self, uid: int, prepared: PreparedInvoice | None = None, *,
+                                   confirmed_matches: list[tuple[StoredOperation, str]] | None = None) -> ConfirmationPrompt | None:
         journal = self.service.journal
         if journal is None:
             return None
-        direct = journal.get_for_user(prepared.operation_id, uid)
-        candidates = ([prepared] if direct is not None else
-            [item for item in self.recoveries.get(uid, {}).values()
-             if (item.request.client_id == prepared.request.client_id
-                 and item.preview.invoice_date == prepared.preview.invoice_date
-                 and item.preview.service_period == prepared.preview.service_period)])
-        matches = []
-        for item in candidates:
-            owned = journal.get_for_user(item.operation_id, uid)
-            if owned is not None:
-                matches.append(owned)
+        matches = confirmed_matches
+        if matches is None:
+            if prepared is None:
+                return None
+            direct = journal.get_for_user(prepared.operation_id, uid)
+            candidates = ([prepared] if direct is not None else
+                [item for item in self.recoveries.get(uid, {}).values()
+                 if (item.request.client_id == prepared.request.client_id
+                     and item.preview.invoice_date == prepared.preview.invoice_date
+                     and item.preview.service_period == prepared.preview.service_period)])
+            matches = []
+            for item in candidates:
+                owned = journal.get_for_user(item.operation_id, uid)
+                if owned is not None:
+                    matches.append(owned)
         if not matches:
             return None
         self.pending.pop(uid, None)
@@ -457,20 +508,40 @@ class Bot:
             status = (f"Invoice проведён. Связанный Tax Invoice №"
                       f"{stored.tax.invoice.number or stored.tax.invoice.document_id} уже найден.")
             action = "Получить PDF"
-        text = (status + "\nПеред следующим действием проверю оба документа в 1С. "
-                "Новый Invoice не создаётся.\n\nРанее подтверждённые данные:\n"
+        identity = "Новый Invoice не создаётся." if invoice is not None else "Проверю ту же подтверждённую операцию."
+        text = (status + "\nПеред следующим действием сверю текущее состояние с 1С. " + identity
+                + "\n\nРанее подтверждённые данные:\n"
                 + preview_text(frozen.preview))
         if delivery == 'delivered':
             return ConfirmationPrompt(text=text + "\nPDF уже был доставлен. Повторно документы и файл не создаём.")
         if delivery == 'sending':
-            return ConfirmationPrompt(text=text + "\nДоставка PDF могла завершиться; проверьте чат. Автоматически повторять отправку нельзя.")
+            return ConfirmationPrompt(text=text + "\n" + _UNCERTAIN_PDF_DELIVERY)
         if delivery == 'finalized':
             return ConfirmationPrompt(text=text + "\nОперация завершена без PDF; нужна отдельная проверка оператором.")
         self._remember_recovery(uid, frozen)
+        if confirmed_matches is not None and self.defer_financial:
+            self._queue_completion(uid, frozen)
+            return ConfirmationPrompt(text=text + "\nРезультат проверки и PDF пришлю сюда автоматически.")
         text += ("\nСозданный Invoice нельзя изменить правкой preview в боте. "
                  "Для изменения записанного документа нужен отдельный проверенный workflow в 1С.") if invoice is not None else ""
         return ConfirmationPrompt(text=text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
             InlineButton(text=action, callback_data=f"recovery:{frozen.operation_id[:16]}")]]))
+
+    def _matching_confirmed_invoices(self, uid: int, matches: Callable[[PreparedInvoice], bool]) -> list[tuple[StoredOperation, str]]:
+        journal = self.service.journal
+        if journal is None or getattr(self.service.onec, 'write_capable', False) is not True:
+            return []
+        results = []
+        for confirmed in self.recoveries.get(uid, {}).values():
+            if not matches(confirmed):
+                continue
+            owned = journal.get_for_user(confirmed.operation_id, uid)
+            if owned is None:
+                continue
+            _, delivery = owned
+            if delivery in ('ready', 'sending'):
+                results.append(owned)
+        return results
 
     def show_preview(self, uid: int, prepared: PreparedInvoice, command: InvoiceCommand,
                      notice: str = "") -> ConfirmationPrompt:
@@ -479,13 +550,19 @@ class Bot:
         for token, (owner, _) in tuple(self.confirmed_tokens.items()):
             if owner == uid:
                 self.confirmed_tokens.pop(token, None)
-        # Legacy/mock bases remain deterministic. A new FirstBit v2 preview
-        # has its own nonce, so same client/date/sample cannot hijack it.
+        previous_context = self.contexts.get(uid)
+        separate_invoice = previous_context is not None and previous_context.separate_invoice
         if prepared.basis.operation_nonce is None:
             existing = self._existing_operation_prompt(uid, prepared)
             if existing is not None:
                 return existing
-        previous_context = self.contexts.get(uid)
+        elif not separate_invoice:
+            confirmed = self._matching_confirmed_invoices(uid, lambda confirmed: (
+                confirmed.request == prepared.request
+                and confirmed.basis == prepared.basis.model_copy(update={'operation_nonce': confirmed.basis.operation_nonce})))
+            existing = self._existing_operation_prompt(uid, confirmed_matches=confirmed)
+            if existing is not None:
+                return existing
         selected_id = (previous_context.selected_client_id if previous_context is not None
                        and previous_context.draft.client == command.client else None)
         supplier_review = (previous_context.supplier_review if previous_context is not None
@@ -527,6 +604,7 @@ class Bot:
                               for line in prepared.preview.lines)})
         self.contexts[uid] = DraftContext(draft=InvoiceDraft.from_command(command), command=command,
                                          prepared=prepared, selected_client_id=selected_id,
+                                         separate_invoice=separate_invoice,
                                          supplier_review=supplier_review,
                                          selected_service_ids={i + 1: line.service_id for i, line in enumerate(prepared.preview.lines)},
                                          line_ids=tuple(line_ids), line_origins=line_origins)
@@ -585,8 +663,10 @@ class Bot:
 
     def show_client_choices(self, uid: int, command: InvoiceCommand | None, choices: ClientCandidates,
                             *, draft: InvoiceDraft | None = None) -> ConfirmationPrompt:
+        context = self.contexts.get(uid)
         pending = PendingClientChoice(token=secrets.token_hex(16), command=command,
-                                      draft=draft, choices=choices, expires_at=time.monotonic() + 300)
+                                      draft=draft, choices=choices, expires_at=time.monotonic() + 300,
+                                      separate_invoice=context is not None and context.separate_invoice)
         self.client_choices[uid] = pending
         self.pending.pop(uid, None)
         text = ["Выберите компанию из найденных вариантов:"]
@@ -627,7 +707,8 @@ class Bot:
         self.client_choices.pop(uid)
         draft = InvoiceDraft.from_command(pending.command) if pending.command is not None else pending.draft
         self.contexts[uid] = DraftContext(draft=draft,
-                                         selected_client_id=candidate.client_id)
+                                         selected_client_id=candidate.client_id,
+                                         separate_invoice=pending.separate_invoice)
         event(request_id=request_id, user_id=uid, stage="client_choice", status="selected")
         try:
             if pending.command is None:
@@ -1054,7 +1135,8 @@ class Bot:
                 base = InvoiceDraft.from_command(command)
                 self.contexts[uid] = DraftContext(draft=base, command=command, prepared=context.prepared,
                     selected_client_id=context.selected_client_id, supplier_review=context.supplier_review,
-                    require_client_choice=context.require_client_choice, selected_service_ids=selected_ids,
+                    require_client_choice=context.require_client_choice, separate_invoice=context.separate_invoice,
+                    selected_service_ids=selected_ids,
                     line_ids=line_ids, line_origins=origins)
                 try:
                     result = await self.prepare_command(uid, command, request_id, self.contexts[uid])
@@ -1117,6 +1199,8 @@ class Bot:
                                                 and draft.client == context.draft.client else None,
                                             supplier_review=context.supplier_review if context
                                                 and draft.client == context.draft.client else None,
+                                            separate_invoice=bool(context and context.separate_invoice)
+                                                or bool(_SEPARATE_INVOICE.search(text)),
                                             selected_service_ids=context.selected_service_ids if same_lines else {},
                                             line_ids=context.line_ids if same_lines else (),
                                             line_origins=context.line_origins if same_lines else {})
@@ -1143,7 +1227,8 @@ class Bot:
                     return await self.search_company(uid, draft, request_id)
                 raise
         if context is None:
-            self.contexts[uid] = DraftContext(draft=InvoiceDraft.from_command(command))
+            self.contexts[uid] = DraftContext(draft=InvoiceDraft.from_command(command),
+                                             separate_invoice=bool(_SEPARATE_INVOICE.search(text)))
         if uncertain_voice is not None:
             self.contexts[uid] = DraftContext.model_validate({**self.contexts[uid].model_dump(),
                 "require_client_choice": True})
@@ -1253,6 +1338,7 @@ class Bot:
         previous = self.contexts[uid]
         self.contexts[uid] = DraftContext(draft=InvoiceDraft.from_command(command),
             selected_client_id=previous.selected_client_id,
+            separate_invoice=builder.separate_invoice,
             selected_service_ids={i: key for i, key in enumerate(builder.ids, 1)})
         try:
             result = await self.prepare_command(uid, command, request_id)
@@ -1307,12 +1393,33 @@ class Bot:
         if (not command.services and (context is None or context.prepared is None)
                 and getattr(self.service.onec, "write_capable", False) is True
                 and hasattr(self.service.onec, "invoice_catalog")):
-            selected = self.contexts[uid].selected_client_id
+            draft_context = self.contexts[uid]
+            selected = draft_context.selected_client_id
+            client = None
             if selected is None:
                 try:
-                    client = await self.service.onec.resolve_client(command.client)
+                    client = ResolvedClient.model_validate(await asyncio.wait_for(
+                        self.service.onec.resolve_client(command.client), self.service.timeout))
                 except ClientChoiceRequired as exc:
                     return self.show_client_choices(uid, command, exc.choices)
+            if (not draft_context.separate_invoice
+                    and (selected is not None or not draft_context.require_client_choice)
+                    and command.invoice_date is not None and command.tax.mode == 'default'
+                    and command.previous == 'none' and not command.preview_overrides):
+                client_id = selected if selected is not None else client.client_id
+                confirmed = self._matching_confirmed_invoices(uid, lambda confirmed: (
+                    confirmed.request.client_id == client_id
+                    and confirmed.preview.invoice_date == command.invoice_date
+                    and (command.period is None or confirmed.preview.service_period == command.period)))
+                if confirmed and selected is not None:
+                    fresh = ResolvedClient.model_validate(await asyncio.wait_for(
+                        self.service.onec.resolve_client(command.client, selected_id=selected), self.service.timeout))
+                    if fresh.client_id != selected:
+                        raise UserProblem("Компания изменилась в 1С. Выполните поиск заново.")
+                existing = self._existing_operation_prompt(uid, confirmed_matches=confirmed)
+                if existing is not None:
+                    return existing
+            if selected is None:
                 return self.show_client_choices(uid, command, ClientCandidates(candidates=(
                     ClientCandidate(client_id=client.client_id, display_name=client.display_name,
                         full_name=client.display_name),)))
@@ -1322,7 +1429,8 @@ class Bot:
                 raise UserProblem("В 1С нет доступных услуг.")
             self.pending.pop(uid, None)
             self.builders[uid] = InvoiceBuilder(token=secrets.token_hex(16), command=command,
-                catalog=catalog, expires_at=time.monotonic() + 3600, client_id=selected)
+                catalog=catalog, expires_at=time.monotonic() + 3600, client_id=selected,
+                separate_invoice=draft_context.separate_invoice)
             return self.builder_menu(uid)
         try:
             prepared = await self.service.prepare(command, request_id, uid,
@@ -1440,11 +1548,14 @@ class Bot:
                             except DeliveryFailure:
                                 pass  # Progress text never gates accounting or PDF.
                         try:
-                            result = await self.service.execute(receipt.prepared, request_id, uid)
+                            if background_attempt >= 0:
+                                result = await self.service.execute(receipt.prepared, request_id, uid, resume_confirmed=True)
+                            else:
+                                result = await self.service.execute(receipt.prepared, request_id, uid)
                         except WorkflowFailure as first:
                             if (getattr(self.service.onec, 'requires_tax_invoice', False) is not True
                                     or first.state not in ('draft', 'posted')
-                                    or first.stage in ('schema', 'source_deleted', 'stale', 'write_disabled')
+                                    or first.stage not in _COMPLETION_RETRY_STAGES
                                     or background_attempt >= 0):
                                 raise
                             # One bounded GET-first continuation of the same frozen
@@ -1493,6 +1604,7 @@ class Bot:
                 if unparsed and getattr(self.service.onec, "preview_only", False) is True else str(exc))
         except WorkflowFailure as exc:
             receipt.failure_stage = exc.stage
+            receipt.failure_state = exc.state
             if exc.stage == "stale" and exc.state == "not_started" and receipt.prepared is not None:
                 try:
                     refreshed = await self.service.refresh(receipt.prepared, request_id, uid)
@@ -1510,18 +1622,20 @@ class Bot:
             else:
                 if receipt.prepared is not None:
                     self._remember_recovery(uid, receipt.prepared)
-                if background_attempt == 0 and exc.stage in {
-                        'resolve', 'reconcile', 'create', 'post', 'tax_reconcile',
-                        'tax_generate', 'tax_post', 'tax_refresh', 'tax_pdf'}:
+                if background_attempt >= 0 and exc.stage in _PREFLIGHT_WAIT_STAGES:
+                    if background_attempt == 0:
+                        receipt.response_text = ("Подтверждённый счёт занят другой сессией 1С."
+                            if exc.stage == 'editing_lock' else "Форма подтверждённого счёта в 1С временно недоступна.")
+                        receipt.response_text += " Я продолжу с этим же документом, когда смогу открыть его в 1С."
+                elif (background_attempt == 0 and exc.stage in _COMPLETION_RETRY_STAGES
+                      and exc.state in ('draft', 'posted')):
                     receipt.response_text = ("1С пока не подтвердила завершение операции. "
                         "Через короткую паузу автоматически сверю этот же счёт и продолжу; новый Invoice не создаю.")
                 elif exc.stage == 'tax_pdf' and background_attempt >= 0:
                     receipt.response_text = (
                         "Invoice и Tax Invoice проведены в 1С, но 1С не выдала PDF после повторной попытки. "
                         "Документы сохранены; нужна проверка доступа к печати FirstBit.")
-                elif background_attempt > 0 and exc.stage in {
-                        'resolve', 'reconcile', 'create', 'post', 'tax_reconcile',
-                        'tax_generate', 'tax_post', 'tax_refresh'}:
+                elif background_attempt > 0 and exc.stage in _COMPLETION_RETRY_STAGES:
                     receipt.response_text = ("Автоматически завершить операцию пока не удалось. "
                         "Состояние сохранено; бухгалтерские действия не повторялись вслепую. "
                         "Команда /retry проверит состояние и продолжит этот же счёт.")

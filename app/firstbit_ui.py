@@ -9,6 +9,74 @@ from urllib.parse import urlsplit, parse_qs, unquote
 from uuid import UUID
 
 from app.domain import BackendFailure
+from app.firstbit import FirstBitSessionCleanupUnavailable
+
+
+EDITING_LOCK = 'firstbit_ui_editing_lock'
+PREFLIGHT_UNAVAILABLE = 'firstbit_ui_preflight_unavailable'
+_TRANSIENT_FORM_ERRORS = frozenset({'firstbit_ui_session_unavailable', 'firstbit_ui_command_not_ready',
+                                    'firstbit_ui_login_timeout'})
+_EDITING_LOCK_FIELDS = {
+    'Title': 'Cannot start editing',
+    'ErrorMessage': 'You are editing this data in another session. Would you like to start editing anyway? '
+                    '(you will not be able to finish editing in another session)',
+}
+
+
+def native_editing_lock(raw: str, url: str, base_url: str) -> bool:
+    """Identify the blocked lock notice, never an acknowledgement or controller action."""
+    import json
+
+    if len(raw) > 8192:
+        return False
+
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('Duplicate object member')
+        return result
+
+    def reject_constant(value):
+        raise ValueError('Invalid JSON constant')
+
+    def objects(node):
+        if isinstance(node, dict):
+            yield node
+            node = node.values()
+        elif not isinstance(node, list):
+            return
+        for child in node:
+            yield from objects(child)
+
+    try:
+        request_url = urlsplit(url)
+        expected_url = urlsplit(base_url)
+        if ((request_url.scheme, request_url.netloc) != (expected_url.scheme, expected_url.netloc)
+                or not request_url.path.endswith('/e1cib/logForm')):
+            return False
+        envelope = json.loads(raw.lstrip(chr(65279)), object_pairs_hook=unique_object, parse_constant=reject_constant)
+        if not isinstance(envelope, dict) or set(envelope) != {'root'}:
+            return False
+        root = envelope['root']
+        if not isinstance(root, dict):
+            return False
+        fields = {}
+        for obj in objects(root):
+            if any(key.casefold() in {'writemode', 'generic', 'action'} for key in obj):
+                return False
+            if 'name' not in obj:
+                continue
+            name = obj['name']
+            if name not in (*_EDITING_LOCK_FIELDS, 'FormPresentation', 'FormURL') or name in fields:
+                return False
+            values = [obj[key] for key in ('Value', 'value', 'val') if key in obj]
+            if name in _EDITING_LOCK_FIELDS and (len(values) != 1 or not isinstance(values[0], str)):
+                return False
+            fields[name] = ' '.join(values[0].split()) if name in _EDITING_LOCK_FIELDS else None
+        return (set(fields) == {*_EDITING_LOCK_FIELDS, 'FormPresentation', 'FormURL'}
+                and all(fields[name] == value for name, value in _EDITING_LOCK_FIELDS.items()))
+    except (ValueError, TypeError, RecursionError):
+        return False
 
 
 def native_reference_id(reference: UUID) -> str:
@@ -67,6 +135,44 @@ def native_method_name(raw: str) -> str | None:
         return None
 
 
+def _retention_settings_envelope(raw: str) -> tuple | None:
+    import json
+    if len(raw) > 1024:
+        return None
+    try:
+        # Keep all object members so duplicate keys cannot hide another action.
+        envelope = json.loads(raw.lstrip(chr(65279)), object_pairs_hook=tuple)
+    except (ValueError, RecursionError):
+        return None
+    return envelope if isinstance(envelope, tuple) else None
+
+
+def _is_retention_settings_read(envelope: tuple | None) -> bool:
+    return envelope == (('root', (('name', 'UseRetentionOnSales'), ('#param', []), ('param', []))),)
+
+
+def _retention_settings_shape(envelope: tuple | None) -> dict:
+    if envelope is None:
+        return {'parsed': False}
+    root = next((value for key, value in envelope if key == 'root'), None)
+    outer = [key for key, _ in envelope if key == 'root']
+    shape = {'parsed': True, 'outer_members': outer, 'other_outer_count': len(envelope) - len(outer)}
+    if isinstance(root, tuple):
+        members = [key for key, _ in root if key in ('name', 'param', '#param', 'prm', 'generic')]
+        parameters = []
+        for key, value in root:
+            if key not in ('param', '#param'):
+                continue
+            field = {'member': key}
+            if isinstance(value, (list, tuple)):
+                field.update(kind='array' if isinstance(value, list) else 'object', count=len(value))
+            else:
+                field['kind'] = type(value).__name__
+            parameters.append(field)
+        shape.update(root_members=members, other_root_count=len(root) - len(members), parameters=parameters)
+    return shape
+
+
 def native_session_rejected(payload: bytes) -> bool:
     """Recognize only the platform's pre-application session rejection."""
     import json
@@ -100,6 +206,8 @@ def native_session_rejected(payload: bytes) -> bool:
 
 
 class FirstBitUI:
+    _cleanup_step_timeout = 5
+
     def __init__(self,settings,*,private_root:Path):
         self.settings=settings
         candidate=Path(private_root)
@@ -113,6 +221,8 @@ class FirstBitUI:
         self._pw=self._context=self._page=None
         self._profile=None
         self._profile_tmp=None
+        self._cleanup_task=None
+        self._cleanup_failed=False
         self._trace=[]
         self._capture_native_print=False
         self._login_submitted=False
@@ -247,8 +357,6 @@ class FirstBitUI:
         # Only navigation/read preparation can reconnect. Actual financial
         # clicks below are one-shot and never covered by this retry.
         from playwright.async_api import TimeoutError as BrowserTimeout
-        retryable={'firstbit_ui_session_unavailable','firstbit_ui_command_not_ready',
-                   'firstbit_ui_login_timeout'}
         for attempt in range(2):
             if self._session_failed and self._context is not None:
                 await self.aclose()
@@ -266,7 +374,7 @@ class FirstBitUI:
                     await self.aclose()
                 return await self._open_once(kind,reference,number)
             except (BrowserTimeout,BackendFailure) as error:
-                if attempt or (isinstance(error,BackendFailure) and str(error) not in retryable):
+                if attempt or (isinstance(error,BackendFailure) and str(error) not in _TRANSIENT_FORM_ERRORS):
                     raise
                 await self.aclose()
 
@@ -308,6 +416,17 @@ class FirstBitUI:
         await field.wait_for(state='hidden')
         self._verified_document=(kind,UUID(str(reference)))
 
+    async def _financial_form(self,kind,reference,number):
+        try:
+            page=await self._open_document(kind,reference,number)
+            await self._assert_reference(kind,reference)
+            await self._wait_commands()
+        except BackendFailure as error:
+            if str(error) in _TRANSIENT_FORM_ERRORS:
+                raise BackendFailure(PREFLIGHT_UNAVAILABLE) from None
+            raise
+        return page
+
     async def post_document(self,kind,reference,number,before_action,*,before_send,on_rejected=None):
         if not callable(before_action) or not callable(before_send):
             raise BackendFailure('firstbit_ui_missing_write_guard')
@@ -316,10 +435,8 @@ class FirstBitUI:
             # before opening a fresh one, then claim only at transport dispatch.
             await self.aclose()
             await before_action()
-            page=await self._open_document(kind,reference,number)
             try:
-                await self._assert_reference(kind,reference)
-                await self._wait_commands()
+                page=await self._financial_form(kind,reference,number)
                 control=page.locator('[id$="_FormPost"]:visible')
                 await control.wait_for(state='visible')
                 dispatched=False
@@ -361,15 +478,39 @@ class FirstBitUI:
                 async def dispatch(route):
                     nonlocal dispatched,dispatch_error
                     request=route.request
-                    method=native_method_name(request.post_data or '') if request.method=='POST' else None
-                    native=urlsplit(request.url).path
+                    raw=(request.post_data or '') if request.method=='POST' else ''
+                    if dispatch_error is not None or self.session_cleanup_blocked:
+                        await route.abort()
+                        return
+                    if raw and native_editing_lock(raw, request.url, self.settings.base_url):
+                        if not dispatched:
+                            dispatch_error=BackendFailure(EDITING_LOCK)
+                            dispatch_event.set()
+                        await route.abort()
+                        return
+                    method=native_method_name(raw) if raw else None
+                    request_url=urlsplit(request.url)
+                    native=request_url.path
                     if (request.method=='POST' and (any(part in native for part in ('/forms/','/modules/','/cmi/')) or native.endswith('/logForm'))
                             and method not in ('FormPost','FormPostAndClose','ActiveNotifications',
                                                'SessionLockParameters','CanUseSeparatedData',
                                                'EnablePerformanceMeasurements',
-                                               'GetCustomerOrdersStatuses','form::forceLockProperties') and not dispatched):
+                                               'GetCustomerOrdersStatuses','form::forceLockProperties')):
+                        if dispatched:
+                            await route.abort()
+                            return
+                        record = {'kind': kind, 'method': method}
+                        if kind == 'InventoryExpense' and method == 'UseRetentionOnSales':
+                            envelope = _retention_settings_envelope(raw)
+                            publication = urlsplit(self.settings.base_url.removesuffix('odata/standard.odata/'))
+                            if (_is_retention_settings_read(envelope)
+                                    and (request_url.scheme, request_url.netloc) == (publication.scheme, publication.netloc)
+                                    and native.startswith(publication.path + 'e1cib/')):
+                                await route.continue_()
+                                return
+                            record['shape'] = _retention_settings_shape(envelope)
                         artifact=self.root/('native-post-unrecognized-'+uuid.uuid4().hex+'.json')
-                        artifact.write_text(__import__('json').dumps({'kind':kind,'method':method}))
+                        artifact.write_text(__import__('json').dumps(record))
                         artifact.chmod(0o600)
                         dispatch_error=BackendFailure('firstbit_ui_post_unrecognized_command')
                         dispatch_event.set()
@@ -424,10 +565,8 @@ class FirstBitUI:
                 # session. A previous session can be invalidated by read-back.
                 await self.aclose()
                 await before_action()
-                page=await self._open_document('InventoryExpense',reference,number)
                 try:
-                    await self._assert_reference('InventoryExpense',reference)
-                    await self._wait_commands()
+                    page=await self._financial_form('InventoryExpense',reference,number)
                     control=page.locator('[id$="_GenerateTaxInvoice"]:visible > a')
                     await control.wait_for(state='visible')
                     self._verified_document=None
@@ -440,8 +579,25 @@ class FirstBitUI:
 
                     async def dispatch(route):
                         request=route.request
-                        if (request.method != 'POST' or
-                                native_method_name(request.post_data or '') != 'GenerateTaxInvoice'):
+                        if self._generate_dispatch_error is not None or self.session_cleanup_blocked:
+                            await route.abort()
+                            return
+                        raw=(request.post_data or '') if request.method=='POST' else ''
+                        if raw and native_editing_lock(raw, request.url, self.settings.base_url):
+                            if not self._generate_dispatched:
+                                self._generate_dispatch_error=BackendFailure(EDITING_LOCK)
+                                self._generate_event.set()
+                            await route.abort()
+                            return
+                        method=native_method_name(raw) if raw else None
+                        if raw and urlsplit(request.url).path.endswith('/logForm') and method in (
+                                None, 'controller::write', 'FormPost', 'FormPostAndClose'):
+                            if not self._generate_dispatched:
+                                self._generate_dispatch_error=BackendFailure('firstbit_ui_generate_unrecognized_command')
+                                self._generate_event.set()
+                            await route.abort()
+                            return
+                        if method != 'GenerateTaxInvoice':
                             await route.continue_()
                             return
                         if self._generate_dispatched or self._generate_preflight_failed:
@@ -499,6 +655,7 @@ class FirstBitUI:
                     if attempt or (isinstance(error,BackendFailure) and
                             str(error) not in ('firstbit_ui_session_unavailable','firstbit_ui_command_not_ready')):
                         raise
+                finally:
                     await self.aclose()
 
     async def _print_once(self,reference,number,before_action):
@@ -571,22 +728,55 @@ class FirstBitUI:
             await asyncio.sleep(.2)
         raise BackendFailure('firstbit_ui_command_not_ready')
 
+    @property
+    def session_cleanup_blocked(self):
+        return getattr(self, '_cleanup_failed', False) or getattr(self, '_cleanup_task', None) is not None
+
     async def aclose(self):
+        if getattr(self, '_cleanup_failed', False):
+            raise FirstBitSessionCleanupUnavailable()
+        cleanup = getattr(self, '_cleanup_task', None)
+        if cleanup is None:
+            if self._context is None and self._pw is None and getattr(self, '_profile_tmp', None) is None:
+                return
+            # Reject new routed requests before yielding to the close task.
+            self._cleanup_task = cleanup = asyncio.create_task(self._close_owned_session())
+        if not await asyncio.shield(cleanup):
+            raise FirstBitSessionCleanupUnavailable()
+
+    @staticmethod
+    def _cleanup_step_succeeded(task):
+        return not task.cancelled() and task.exception() is None
+
+    async def _cleanup_step(self, close):
+        task = asyncio.create_task(close())
+        done, _ = await asyncio.wait((task,), timeout=self._cleanup_step_timeout)
+        if not done:
+            task.cancel()
+            task.add_done_callback(self._cleanup_step_succeeded)
+            return False
+        return self._cleanup_step_succeeded(task)
+
+    async def _close_owned_session(self):
         try:
+            context_closed = self._context is None and self._pw is None
             if self._context is not None:
-                await self._context.close()
+                context_closed = await self._cleanup_step(self._context.close)
+            driver_stopped = self._pw is not None and await self._cleanup_step(self._pw.stop)
+            if not (context_closed or driver_stopped):
+                self._cleanup_failed = True
+                return False
+            self._context = self._page = self._verified_document = self._pw = None
+            temporary = getattr(self, '_profile_tmp', None)
+            if temporary is not None:
+                temporary.cleanup()
+                self._profile_tmp = self._profile = None
+            return True
+        except asyncio.CancelledError:
+            self._cleanup_failed = True
+            raise
+        except Exception:
+            self._cleanup_failed = True
+            return False
         finally:
-            self._context=self._page=None
-            self._verified_document=None
-            try:
-                if self._pw is not None:
-                    await self._pw.stop()
-            finally:
-                self._pw=None
-                temporary=getattr(self,'_profile_tmp',None)
-                if temporary is not None:
-                    try:
-                        temporary.cleanup()
-                    finally:
-                        self._profile_tmp=None
-                        self._profile=None
+            self._cleanup_task = None
