@@ -1,5 +1,6 @@
 """Dedicated project-local native FirstBit UI; OData remains accounting authority."""
 import asyncio
+import logging
 import re
 import uuid
 import time
@@ -223,6 +224,7 @@ class FirstBitUI:
         self._profile_tmp=None
         self._cleanup_task=None
         self._cleanup_failed=False
+        self._native_session=None
         self._trace=[]
         self._capture_native_print=False
         self._login_submitted=False
@@ -243,7 +245,7 @@ class FirstBitUI:
         self._session_failed=False
         self._login_submitted=False
         self._login_rejected.clear()
-        from playwright.async_api import async_playwright
+        from playwright.async_api import Error as BrowserError, async_playwright
         self._pw=await async_playwright().start()
         import tempfile
         self._profile_tmp=tempfile.TemporaryDirectory(prefix='session-',dir=self.root)
@@ -251,6 +253,7 @@ class FirstBitUI:
         self._context=await self._pw.chromium.launch_persistent_context(str(self._profile),
             headless=True,channel='chromium',chromium_sandbox=True,accept_downloads=True,service_workers="block")
         self._page=self._context.pages[0]
+        page=self._page
         self._page.set_default_timeout(25000)
         def native_command(request):
             path=urlsplit(request.url).path
@@ -268,6 +271,11 @@ class FirstBitUI:
         async def native_response(response):
             from urllib.parse import urlsplit
             path=urlsplit(response.url).path
+            try:
+                self._observe_native_session(page, response)
+            except BrowserError:
+                # Playwright may report a response without an available frame.
+                pass
             method_name=native_method_name(response.request.post_data or '') if response.request.method=='POST' else None
             if method_name=='GenerateTaxInvoice' and self._capture_native_print:
                 self._generate_ack=response.status
@@ -342,6 +350,23 @@ class FirstBitUI:
                 return
             await self._page.wait_for_timeout(500)
         raise BackendFailure('firstbit_ui_login_timeout')
+
+    def _observe_native_session(self, page, response):
+        if page is not self._page or self.session_cleanup_blocked or not self._login_submitted:
+            return
+        if not 200 <= response.status < 300:
+            return
+        actual = urlsplit(response.url)
+        publication = urlsplit(self.settings.base_url.removesuffix('odata/standard.odata/'))
+        directory, separator, resource = actual.path.partition('/e1cib/')
+        if (not separator or not resource or not actual.path.startswith(publication.path)
+                or (actual.scheme, actual.netloc) != (publication.scheme, publication.netloc)
+                or any(part in ('.', '..') for part in unquote(directory).split('/'))
+                or response.request.frame is not page.main_frame):
+            return
+        session = response.request.headers.get('vrs-session')
+        if session:
+            self._native_session = (f'{actual.scheme}://{actual.netloc}{directory}/e1cib/logout', session)
 
     async def _open_document(self,kind,reference,number):
         try:
@@ -757,8 +782,23 @@ class FirstBitUI:
             return False
         return self._cleanup_step_succeeded(task)
 
+    async def _logout_owned_session(self):
+        # The verified browser logout uses the current page's vrs-session as
+        # seanceId. Send only that RPC while page routes still reject late work.
+        url, session = self._native_session
+        response = await self._context.request.post(
+            url, params={'seanceId': session, 'beaconAPI': 'true'},
+            data=b'{"root":{}}', headers={'content-type': 'application/json'},
+            max_redirects=0, timeout=self._cleanup_step_timeout * 1000,
+        )
+        if response.status != 200 or response.headers.get('location') or await response.body():
+            raise FirstBitSessionCleanupUnavailable()
+
     async def _close_owned_session(self):
         try:
+            if (getattr(self, '_native_session', None) is not None
+                    and not await self._cleanup_step(self._logout_owned_session)):
+                logging.getLogger(__name__).warning('firstbit_ui_logout_unacknowledged')
             context_closed = self._context is None and self._pw is None
             if self._context is not None:
                 context_closed = await self._cleanup_step(self._context.close)
@@ -779,4 +819,5 @@ class FirstBitUI:
             self._cleanup_failed = True
             return False
         finally:
+            self._native_session = None
             self._cleanup_task = None
