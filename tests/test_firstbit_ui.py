@@ -158,6 +158,9 @@ def test_lost_form_context_requires_exact_platform_rejection(change):
     ('UnexpectedMutation',200,False,None),
     ('FormPost',500,False,'orders'),
     ('ControllerPost',200,False,'retention'),
+    ('ControllerPost',200,False,'retention_direct_id'),
+    ('ControllerPost',200,False,'retention_localized'),
+    ('ControllerPost',200,False,'retention_other_locale'),
     ('ControllerPost',500,False,'orders'),
     ('ControllerPost',500,True,'orders'),
     ('FormPost',200,False,'retention_args'),
@@ -168,12 +171,30 @@ def test_lost_form_context_requires_exact_platform_rejection(change):
     ('FormPost',200,False,'retention_duplicate_name'),
     ('FormPost',200,False,'retention_wrong_origin'),
     ('FormPost',200,False,'retention_wrong_publication'),
+    ('FormPost',200,False,'retention_wrong_route'),
+    ('FormPost',200,False,'retention_wrong_document'),
+    ('FormPost',200,False,'retention_wrong_locale'),
+    ('FormPost',200,False,'retention_nested_locale'),
+    ('FormPost',200,False,'retention_encoded_traversal'),
+    ('FormPost',200,False,'retention_missing_id'),
+    ('FormPost',200,False,'retention_empty_id'),
+    ('FormPost',200,False,'retention_duplicate_id'),
+    ('FormPost',200,False,'retention_bad_percent_id'),
+    ('FormPost',200,False,'retention_bad_utf8_id'),
+    ('FormPost',200,False,'retention_nul_id'),
+    ('FormPost',200,False,'retention_control_id'),
+    ('FormPost',200,False,'retention_unknown_query'),
+    ('FormPost',200,False,'retention_extra_query'),
     ('FormPost',200,False,'editing_lock'),
     ('FormPost',200,False,'unknown_lock'),
 ])
 def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejection(method,status,lost_form,preflight,tmp_path):
     import asyncio
     import json
+
+    direct_retention = preflight in ('retention', 'retention_direct_id')
+    retention_allowed = direct_retention or preflight in ('retention_localized', 'retention_other_locale')
+
     async def scenario():
         ui=FirstBitUI.__new__(FirstBitUI)
         ui._lock=asyncio.Lock()
@@ -212,6 +233,22 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
             post_data='{"root":{"name":"GetCustomerOrdersStatuses"}}'
         if preflight and preflight.startswith('retention'):
             ReadRequest.post_data='{"root":{"name":"UseRetentionOnSales","#param":[],"param":[]}}'
+            if not direct_retention:
+                locale = 'ru_RU' if preflight == 'retention_other_locale' else 'en_US'
+                ReadRequest.url=ReadRequest.url.replace('/e1cib/',f'/{locale}/e1cib/')
+            queries = {
+                'retention': '',
+                'retention_missing_id': '',
+                'retention_empty_id': '?id=',
+                'retention_duplicate_id': '?id=synthetic&id=another',
+                'retention_bad_percent_id': '?id=%ZZ',
+                'retention_bad_utf8_id': '?id=%FF',
+                'retention_nul_id': '?id=%00',
+                'retention_control_id': '?id=synthetic%0A',
+                'retention_unknown_query': '?method=synthetic',
+                'retention_extra_query': '?id=synthetic&method=another',
+            }
+            ReadRequest.url += queries.get(preflight, '?id=synthetic%3Bmodule%3Dref')
         if preflight=='retention_without_marker':
             ReadRequest.post_data=ReadRequest.post_data.replace('"#param":[],','')
         if preflight=='retention_args':
@@ -227,7 +264,15 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
         if preflight=='retention_wrong_origin':
             ReadRequest.url=ReadRequest.url.replace('synthetic.invalid','another.invalid')
         if preflight=='retention_wrong_publication':
-            ReadRequest.url=ReadRequest.url.replace('/accounting/','/another/')
+            ReadRequest.url=ReadRequest.url.replace('/accounting/','/accounting-other/')
+        if preflight=='retention_wrong_route':
+            ReadRequest.url=ReadRequest.url.replace('/modules/call','/logout')
+        if preflight=='retention_wrong_locale':
+            ReadRequest.url=ReadRequest.url.replace('/en_US/','/en/')
+        if preflight=='retention_nested_locale':
+            ReadRequest.url=ReadRequest.url.replace('/en_US/','/en_US/en_US/')
+        if preflight=='retention_encoded_traversal':
+            ReadRequest.url=ReadRequest.url.replace('/en_US/','/en_US/%2e%2e/')
         if preflight in ('editing_lock', 'unknown_lock'):
             lock = editing_lock_notice()
             if preflight == 'unknown_lock':
@@ -236,7 +281,7 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
                 lock = nested_editing_lock_notice()
             ReadRequest.url='https://synthetic.invalid/browser/publication/e1cib/logForm'
             ReadRequest.post_data=json.dumps(lock)
-        blocked_preflight=preflight not in (None,'orders','retention')
+        blocked_preflight=preflight not in (None,'orders') and not retention_allowed
         class ReadRoute:
             request=ReadRequest()
             async def continue_(self):events.append('read-preflight')
@@ -249,13 +294,15 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
                     await page.handler(ReadRoute())
                     if 'abort-read' in events and preflight not in ('editing_lock', 'unknown_lock'):return
                 await page.handler(Route())
-                if preflight=='retention':
+                if retention_allowed:
                     await page.handler(Route())
+                    await page.handler(ReadRoute())
         class Page:
             def locator(self,selector):return Control()
             def on(self,event,handler):self.response_handler=handler
             async def route(self,pattern,handler):self.handler=handler
         page=Page()
+        kind='TaxInvoice' if preflight=='retention_wrong_document' else 'InventoryExpense'
         async def close():events.append('close')
         async def validate(*args):events.append('validate')
         async def open_doc(*args):events.append('open');return page
@@ -273,16 +320,23 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
             assert not ({'claim','dispatch','rejected'} & set(events))
         elif blocked_preflight:
             with pytest.raises(BackendFailure,match='firstbit_ui_post_unrecognized_command'):
-                await ui.post_document('InventoryExpense',UUID(int=1),'SYNTHETIC',validate,
+                await ui.post_document(kind,UUID(int=1),'SYNTHETIC',validate,
                                        before_send=claim,on_rejected=rejected)
             assert 'abort-read' in events
             assert 'read-preflight' not in events and 'claim' not in events and 'dispatch' not in events
             artifact,=tmp_path.glob('native-post-unrecognized-*.json')
             diagnostic=artifact.read_text()
             record=json.loads(diagnostic)
+            if preflight=='retention_wrong_document':
+                assert record=={'kind':'TaxInvoice','method':'UseRetentionOnSales'}
+                return
             assert record['shape']['outer_members']==['root']
             assert 'private_action' not in diagnostic and 'controller::write' not in diagnostic
+            assert ReadRequest.url not in diagnostic and 'module%3Dref' not in diagnostic
+            if preflight in ('retention_wrong_publication', 'retention_extra_query'):
+                assert record['shape_allowed'] is True and record['route_allowed'] is False
             if preflight=='retention_args':
+                assert record['shape_allowed'] is False and record['route_allowed'] is True
                 assert record['shape']['parameters']==[
                     {'member':'#param','kind':'array','count':0},
                     {'member':'param','kind':'array','count':1},
@@ -295,7 +349,9 @@ def test_native_post_claims_at_dispatch_and_releases_only_proved_session_rejecti
             assert events.index('validate')<events.index('open')<events.index('claim')<events.index('dispatch')
             assert events.index('read-preflight')<events.index('claim')
             assert events.count('claim')==events.count('dispatch')==1
-            if preflight=='retention':assert events.count('abort')==1
+            if retention_allowed:
+                assert events.count('abort')==events.count('abort-read')==1
+                assert events.count('read-preflight')==1
             assert 'rejected' not in events
         elif method in ('FormPost','ControllerPost'):
             with pytest.raises(BackendFailure):

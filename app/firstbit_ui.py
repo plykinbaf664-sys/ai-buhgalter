@@ -6,7 +6,7 @@ import uuid
 import time
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit, parse_qs, unquote
+from urllib.parse import SplitResult, urlsplit, parse_qs, unquote
 from uuid import UUID
 
 from app.domain import BackendFailure
@@ -150,6 +150,28 @@ def _retention_settings_envelope(raw: str) -> tuple | None:
 
 def _is_retention_settings_read(envelope: tuple | None) -> bool:
     return envelope == (('root', (('name', 'UseRetentionOnSales'), ('#param', []), ('param', []))),)
+
+
+def _is_retention_settings_route(request: SplitResult, base_url: str) -> bool:
+    publication = urlsplit(base_url.removesuffix('odata/standard.odata/'))
+    if ((request.scheme, request.netloc) != (publication.scheme, publication.netloc)
+            or request.fragment or not request.path.startswith(publication.path)):
+        return False
+    route = request.path.removeprefix(publication.path)
+    if not request.query:
+        return route == 'e1cib/modules/call'
+    # The browser uses a locale such as en_US and an opaque module ID.
+    if not re.fullmatch(r'(?:[a-z]{2}_[A-Z]{2}/)?e1cib/modules/call', route):
+        return False
+    if re.search(r'%(?![0-9A-Fa-f]{2})', request.query):
+        return False
+    try:
+        parameters = parse_qs(request.query, keep_blank_values=True, strict_parsing=True,
+                              encoding='utf-8', errors='strict', max_num_fields=1)
+    except ValueError:
+        return False
+    module_id = parameters.get('id', [''])[0]
+    return module_id.isprintable() and bool(module_id.strip())
 
 
 def _retention_settings_shape(envelope: tuple | None) -> dict:
@@ -516,7 +538,8 @@ class FirstBitUI:
                     method=native_method_name(raw) if raw else None
                     request_url=urlsplit(request.url)
                     native=request_url.path
-                    if (request.method=='POST' and (any(part in native for part in ('/forms/','/modules/','/cmi/')) or native.endswith('/logForm'))
+                    if (request.method=='POST' and (method == 'UseRetentionOnSales'
+                            or any(part in native for part in ('/forms/','/modules/','/cmi/')) or native.endswith('/logForm'))
                             and method not in ('FormPost','FormPostAndClose','ActiveNotifications',
                                                'SessionLockParameters','CanUseSeparatedData',
                                                'EnablePerformanceMeasurements',
@@ -527,13 +550,13 @@ class FirstBitUI:
                         record = {'kind': kind, 'method': method}
                         if kind == 'InventoryExpense' and method == 'UseRetentionOnSales':
                             envelope = _retention_settings_envelope(raw)
-                            publication = urlsplit(self.settings.base_url.removesuffix('odata/standard.odata/'))
-                            if (_is_retention_settings_read(envelope)
-                                    and (request_url.scheme, request_url.netloc) == (publication.scheme, publication.netloc)
-                                    and native.startswith(publication.path + 'e1cib/')):
+                            shape_allowed = _is_retention_settings_read(envelope)
+                            route_allowed = _is_retention_settings_route(request_url, self.settings.base_url)
+                            if shape_allowed and route_allowed:
                                 await route.continue_()
                                 return
-                            record['shape'] = _retention_settings_shape(envelope)
+                            record.update(shape=_retention_settings_shape(envelope),
+                                          shape_allowed=shape_allowed, route_allowed=route_allowed)
                         artifact=self.root/('native-post-unrecognized-'+uuid.uuid4().hex+'.json')
                         artifact.write_text(__import__('json').dumps(record))
                         artifact.chmod(0o600)
