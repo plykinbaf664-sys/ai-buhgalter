@@ -13,7 +13,7 @@ from pydantic import Field
 from app.domain import BackendFailure, ExternalModel, InvoiceConflict, Money, Quantity, TaxInvoice, TaxOperationState, Label, UserProblem
 from app.firstbit import Page, Record, ZERO
 from app.firstbit_write_schema import (
-    CURRENT_VAT_PRICE_FIELD, INVOICE_VAT_FIELDS, VATPriceField,
+    CURRENT_VAT_PRICE_FIELD, INVOICE_VAT_FIELDS, LEGACY_VAT_PRICE_FIELD, VATPriceField,
     canonical_property, require_wire_fields, vat_price_field, wire_name,
 )
 from app.http import bounded_request
@@ -31,6 +31,13 @@ class SupplierVATRegistration(Record):
     Owner: UUID
     Owner_Type: Literal['StandardODATA.Catalog_Entities']
     TRNVAT: str = Field(min_length=1,max_length=500)
+
+
+class TaxBuyer(Record):
+    IsFolder: bool
+    Inactive: bool
+    TRN: str = Field(max_length=500)
+    VATTaxpayer: bool
 
 
 VAT_LINK_SET='InformationRegister_EntityRegistrationsWithTaxAuthorityAsVATPayer'
@@ -149,6 +156,11 @@ class TaxRecord(TaxHeader):
     EntityTRN: str = Field(max_length=500, validation_alias=TAX_TRN_FIELDS['EntityTRN'])
     Inventory: tuple[TaxRow, ...] = Field(min_length=1, max_length=200)
 
+    def uses_registration_trns(self, vat_field: VATPriceField) -> bool:
+        # The modern publication retires both fields. This evidence can reconcile
+        # an already posted TaxInvoice without authorizing the posting of a draft.
+        return self.Posted and vat_field == CURRENT_VAT_PRICE_FIELD and self.CompanyTRN == self.EntityTRN == ''
+
 
 def inspect_tax_schema(raw: bytes) -> tuple[str, VATPriceField]:
     root = ET.fromstring(raw)
@@ -219,6 +231,17 @@ async def _get(adapter, params):
     return await bounded_request(adapter._client, 'GET', url, limit=2_000_000, deadline=15)
 
 
+async def _buyer_tax_number(adapter, key: UUID) -> str:
+    rows = await adapter._rows('Catalog_Companies', model=TaxBuyer, filter=f"Ref_Key eq guid'{key}'")
+    if len(rows) != 1:
+        raise InvoiceConflict()
+    company = rows[0]
+    if (company.Ref_Key != key or company.DeletionMark or company.Inactive or company.IsFolder
+        or company.TRN != company.TRN.strip() or company.VATTaxpayer != bool(company.TRN)):
+        raise InvoiceConflict()
+    return company.TRN
+
+
 async def find_tax_record(adapter, basis, source, vat_field: VATPriceField) -> TaxRecord | None:
     preview = basis.preview
     history = preview.historical_proposal
@@ -259,25 +282,37 @@ async def find_tax_record(adapter, basis, source, vat_field: VATPriceField) -> T
     if record.Entity_Key!=UUID(history.entity_id) or record.IssuingDate.date()!=preview.invoice_date:
         raise InvoiceConflict()
     _,registration=await supplier_registration(adapter,record.Entity_Key,record.IssuingDate)
-    validate_tax_record(record,basis,source,supplier_tax_number=registration.TRNVAT)
+    buyer_tax_number = None
+    if record.uses_registration_trns(vat_field):
+        if record.Company_Key != UUID(basis.client_id):
+            raise InvoiceConflict()
+        buyer_tax_number = await _buyer_tax_number(adapter, record.Company_Key)
+    validate_tax_record(record,basis,source,supplier_tax_number=registration.TRNVAT, vat_field=vat_field,
+                        buyer_tax_number=buyer_tax_number)
     return record
 
 
-def validate_tax_record(record: TaxRecord, basis, source, *, supplier_tax_number: str) -> None:
+def validate_tax_record(record: TaxRecord, basis, source, *, supplier_tax_number: str,
+                        vat_field: VATPriceField = LEGACY_VAT_PRICE_FIELD,
+                        buyer_tax_number: str | None = None) -> None:
     preview=basis.preview
     history=preview.historical_proposal
     refs={r.role:r.reference_id for r in preview.execution_review.references}
     currency=UUID(refs['DocumentCurrency_Key'])
+    if record.uses_registration_trns(vat_field):
+        if buyer_tax_number != (preview.recipient.tax_number or '') or supplier_tax_number != preview.issuer.tax_number:
+            raise InvoiceConflict()
+    elif (record.CompanyTRN != (preview.recipient.tax_number or '')
+          or record.EntityTRN != supplier_tax_number
+          or (preview.issuer.tax_number is not None and record.EntityTRN != preview.issuer.tax_number)):
+        raise InvoiceConflict()
     if (preview.invoice_date is None
         or any(value.date()!=preview.invoice_date for value in (record.Date,record.IssuingDate,record.DateOfOriginalSupply))
         or record.DeletionMark or record.Summary or not _matches(record,UUID(source.document_id))
         or (record.Company_Key,record.Contract_Key,record.Entity_Key)!=(UUID(basis.client_id),UUID(history.contract_id),UUID(history.entity_id))
         or record.DocumentCurrency_Key!=currency or record.AccountingCurrency_Key!=currency
         or record.DocumentAmount!=preview.total or record.DocumentVATAmount!=preview.tax_amount
-        or len(record.Inventory)!=len(preview.lines)
-        or record.CompanyTRN!=(preview.recipient.tax_number or '')
-        or record.EntityTRN!=supplier_tax_number
-        or (preview.issuer.tax_number is not None and record.EntityTRN!=preview.issuer.tax_number)):
+        or len(record.Inventory)!=len(preview.lines)):
         raise InvoiceConflict()
     rows=sorted(record.Inventory,key=lambda r:int(r.LineNumber))
     for index,(actual,expected) in enumerate(zip(rows,preview.lines),1):

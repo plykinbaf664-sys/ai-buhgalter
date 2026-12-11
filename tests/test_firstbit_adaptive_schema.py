@@ -158,6 +158,101 @@ def test_adaptive_native_lifecycle_uses_approved_legacy_pin_and_same_operation(t
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('fault', [None, 'unregistered', 'legacy', 'unposted', 'mixed', 'buyer_trn',
+                                  'buyer_inactive', 'buyer_vat_status', 'supplier_trn', 'pdf_swapped',
+                                  'pdf_unlabeled', 'pdf_shifted', 'pdf_same_side', 'pdf_unexpected_buyer_trn'])
+def test_retired_tax_trns_require_exact_registration_and_pdf_evidence(tmp_path, fault):
+    fixture = AdaptiveTaxFixture()
+    if fault != 'legacy':
+        fixture.migrate()
+    buyer = fixture.records['Catalog_Companies'][0]
+    unregistered_buyer = fault in ('unregistered', 'pdf_same_side', 'pdf_unexpected_buyer_trn')
+    buyer['VATTaxpayer'] = not unregistered_buyer
+    if unregistered_buyer:
+        buyer['TRN'] = ''
+    succeeds = fault in (None, 'unregistered')
+    path = tmp_path / 'private/operations.sqlite'
+
+    class RetiredTrnUI(SyntheticNativeUI):
+        async def generate_tax_invoice(self, *args, **kwargs):
+            await super().generate_tax_invoice(*args, **kwargs)
+            tax = fixture.tax[0]
+            tax['CompanyTRN'] = ''
+            if fault != 'mixed':
+                tax['EntityTRN'] = ''
+            if fault == 'buyer_trn':
+                buyer['TRN'] = 'OTHER-BUYER-TRN'
+            elif fault == 'buyer_inactive':
+                buyer['Inactive'] = True
+            elif fault == 'buyer_vat_status':
+                buyer['VATTaxpayer'] = False
+            elif fault == 'supplier_trn':
+                fixture.vat_registrations[0]['TRNVAT'] = 'OTHER-SUPPLIER-TRN'
+
+        async def print_tax_invoice(self, reference, number, before_action):
+            import pymupdf
+
+            await before_action()
+            self.prints += 1
+            issuer, recipient = self.prepared.preview.issuer.tax_number, self.prepared.preview.recipient.tax_number
+            if fault == 'pdf_swapped':
+                issuer, recipient = recipient, issuer
+            elif fault == 'pdf_unexpected_buyer_trn':
+                recipient = 'UNEXPECTED-BUYER-TRN'
+            label = 'Registration:' if fault == 'pdf_unlabeled' else 'TRN:'
+            buyer_row = 130 if fault != 'pdf_shifted' else 150
+            buyer_label_x = 290 if fault == 'pdf_same_side' else 405
+            with pymupdf.open() as document:
+                page = document.new_page(width=842, height=595)
+                page.insert_text((30, 30), f'Tax Invoice {number}')
+                page.insert_text((35, 130), label)
+                page.insert_text((125, 130), issuer)
+                page.insert_text((buyer_label_x, buyer_row), label)
+                if recipient is not None:
+                    page.insert_text((510, buyer_row), recipient)
+                page.insert_text((510, 170), 'Another field below the TRN row')
+                return document.tobytes()
+
+    ui = RetiredTrnUI(fixture, auto_posted=fault != 'unposted')
+
+    async def scenario():
+        provider = backend(fixture, path, ui)
+        try:
+            prepared = await prepare(provider)
+            ui.prepared = prepared
+            service = InvoiceService(provider, journal=provider.journal, allow_real_writes=True)
+            if succeeds:
+                result = await service.execute(prepared, 'confirm', 123)
+                assert result.tax_invoice.posted and result.pdf.content.startswith(b'%PDF-')
+            else:
+                pdf_rejected = fault.startswith('pdf_')
+                with pytest.raises(WorkflowFailure) as caught:
+                    await service.execute(prepared, 'confirm', 123)
+                assert caught.value.stage == ('tax_pdf' if pdf_rejected else 'readback_mismatch')
+                assert ui.prints == int(pdf_rejected)
+                assert provider.journal.get(prepared.operation_id).pdf is None
+                assert not (path.parent / 'native-pdf').exists()
+        finally:
+            await provider.aclose()
+
+        provider = backend(fixture, path, ui)
+        try:
+            service = InvoiceService(provider, journal=provider.journal, allow_real_writes=True)
+            if succeeds:
+                assert await service.execute(prepared, 'restart', 123) == result
+                assert ui.prints == 1
+            else:
+                with pytest.raises(WorkflowFailure):
+                    await service.execute(prepared, 'restart', 123)
+            assert fixture.posts == ui.posts == ui.generates == 1
+            assert ui.tax_posts == 0 and len(fixture.tax) == 1
+            assert fixture.tax[0]['Posted'] is (fault != 'unposted')
+        finally:
+            await provider.aclose()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('current', [True, False])
 def test_writer_requires_neutral_prepayments_whenever_published(tmp_path, current):
     fixture = AdaptiveTaxFixture()

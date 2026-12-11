@@ -458,6 +458,8 @@ class InvoiceService:
         except SourceMarkedForDeletion:
             raise WorkflowFailure('source_deleted', source.document_id, operation_id, 'unknown') from None
         except InvoiceConflict:
+            event(request_id=request_id, user_id=user_id, stage=stage, status='blocked',
+                  operation_id=operation_id, document_id=source.document_id, error='ReadbackMismatch')
             raise WorkflowFailure('readback_mismatch', source.document_id, operation_id, 'unknown') from None
         except WorkflowFailure:
             raise

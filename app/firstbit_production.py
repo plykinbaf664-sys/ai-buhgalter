@@ -256,18 +256,22 @@ class FirstBitProduction(FirstBitWrite):
         basis=stored.prepared.basis
         source=await self._remote(basis,operation_id)
         if source is None or not source.posted or source.document_id!=invoice.source_document_id:raise InvoiceConflict()
+        uses_registration_trns = False
         async def before_action():
+            nonlocal uses_registration_trns
             schema=await self._schema()
             current=await find_tax_record(self,basis,source,schema.vat_price_field)
             if current is None or not current.Posted or str(current.Ref_Key)!=invoice.document_id or current.DataVersion!=invoice.revision:
                 raise InvoiceConflict()
+            uses_registration_trns = uses_registration_trns or current.uses_registration_trns(schema.vat_price_field)
         content=await self._native_action(self.ui.print_tax_invoice,before_action,
                                           UUID(invoice.document_id),invoice.number)
         pdf=TaxInvoicePdf(content=content,provenance=TaxPdfProvenance(document_id=invoice.document_id,
             source_document_id=source.document_id,document_revision=invoice.revision,
             print_manager='Document.TaxInvoice',template='TaxInvoiceLandscapeEN'))
-        self._verify_native_pdf(pdf,invoice)
         await before_action()  # Bind the downloaded artifact to the still-current document.
+        expected_trns = (basis.preview.issuer.tax_number, basis.preview.recipient.tax_number) if uses_registration_trns else None
+        self._verify_native_pdf(pdf, invoice, expected_trns=expected_trns)
         archive=self.journal.path.parent/'native-pdf'
         if archive.is_symlink():raise BackendFailure('firstbit_pdf_private_path')
         archive.mkdir(mode=0o700,exist_ok=True)
@@ -285,7 +289,7 @@ class FirstBitProduction(FirstBitWrite):
         return pdf
 
     @staticmethod
-    def _verify_native_pdf(pdf,invoice):
+    def _verify_native_pdf(pdf, invoice, *, expected_trns: tuple[str | None, str | None] | None = None):
         import pymupdf
         try:
             with pymupdf.open(stream=pdf.content,filetype='pdf') as document:
@@ -295,5 +299,26 @@ class FirstBitProduction(FirstBitWrite):
                 text=' '.join(' '.join(page.get_text().split()) for page in document)
                 if not invoice.number or invoice.number not in text or 'tax invoice' not in text.casefold():
                     raise ValueError()
+                if expected_trns is not None:
+                    # The first page prints the supplier and buyer TRNs in left and
+                    # right cells on the same row. Text extraction omits an empty cell.
+                    page = document[0]
+                    words = page.get_text('words')
+                    labels = [word for word in words if word[4] == 'TRN:']
+                    row_tolerance = 1.5
+                    if len(labels) != 2 or abs(labels[0][1] - labels[1][1]) > row_tolerance:
+                        raise ValueError()
+                    row_y = min(label[1] for label in labels)
+                    row = sorted((word for word in words if abs(word[1] - row_y) <= row_tolerance),
+                                 key=lambda word: word[0])
+                    supplier_trn, buyer_trn = expected_trns
+                    expected = ['TRN:', supplier_trn, 'TRN:']
+                    if buyer_trn is not None:
+                        expected.append(buyer_trn)
+                    column_split = page.rect.x0 + page.rect.width * 0.4
+                    if ([word[4] for word in row] != expected
+                        or any(left[2] > right[0] for left, right in zip(row, row[1:]))
+                        or row[1][2] > column_split or row[2][0] < column_split):
+                        raise ValueError()
         except Exception:
             raise BackendFailure('firstbit_native_pdf_provenance_mismatch') from None
