@@ -422,7 +422,7 @@ def test_zero_rate_is_read_from_firstbit_not_assumed_five_percent(fixture):
     source["DocumentAmount"] = "3000.00"
     result = run(fixture, prepare)
     assert result.preview.tax_amount == 0
-    assert all(line.tax.rate == 0 and line.tax.treatment == "zero_rated" for line in result.preview.lines)
+    assert all(line.tax.rate == 0 and line.tax.treatment == "export" for line in result.preview.lines)
 
 
 def test_failed_readonly_refresh_reports_resolve_without_claiming_operation_state(fixture):

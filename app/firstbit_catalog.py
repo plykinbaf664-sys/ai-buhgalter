@@ -148,7 +148,7 @@ async def resolve_catalog_basis(adapter, command, company, contract, vat_field):
             current_tax = profiles[0]
         else:
             current_tax = adapter._tax_profile(await adapter._record('Catalog_VATRates', item.VATRate_Key))
-        tax = await adapter._preview_tax(edit.tax or PreviewTaxRequest(mode='rate', rate=Decimal(5)), current_tax)
+        tax = await adapter._preview_tax(edit.tax or command.tax.explicit_choice() or PreviewTaxRequest(mode='rate', rate=Decimal(5)), current_tax)
         line = InvoiceLine(service_id=selection.service_id, description=item.Description,
             quantity=selection.quantity, uom=uom.Description, price=Decimal(0), tax=tax,
             subtotal=Decimal(0), tax_amount=Decimal(0), total=Decimal(0))
@@ -162,7 +162,7 @@ async def resolve_catalog_basis(adapter, command, company, contract, vat_field):
     return await adapter._compose_basis(command, company, contract, source, tuple(lines))
 
 
-async def accounting_rows(adapter, preview, primary):
+async def accounting_rows(adapter, preview, primary, *, historical=False, lines=None):
     """Return current new-row accounting and fingerprint evidence for confirmation."""
     schema = catalog_schema(await adapter._get('$metadata', metadata=True))
     records = await rows(adapter, REGISTER, ItemAccounts, "ItemType eq 'Service'", 500)
@@ -176,12 +176,18 @@ async def accounting_rows(adapter, preview, primary):
             raise UserProblem('В 1С не подтверждены обязательные аналитики продаж услуг. Создание заблокировано.')
         analytics[entity] = found[0].Ref_Key
         evidence.append(found[0].model_dump_json())
-    for line in preview.lines:
+    for line in preview.lines if lines is None else lines:
         item = await item_record(adapter, line.service_id)
         account = select_accounts(records, primary.Entity_Key, item.Ref_Key)
         uom = await adapter._record('Catalog_UOMClassifier', item.UnitOfMeasure_Key)
         tax = adapter._tax_profile(await adapter._record('Catalog_VATRates', line.tax.tax_id))
-        if uom.Description != line.uom or tax != line.tax or line.source_id is not None or line.source_line_number is not None:
+        if (preview.execution_review is not None and not any(
+                ref.role == 'header:ExplicitVATLines' for ref in preview.execution_review.references)
+                and tax.treatment == 'export' and line.tax.treatment == 'zero_rated'):
+            # Older confirmed catalogue plans represented Export as zero_rated.
+            tax = tax.model_copy(update={'treatment': 'zero_rated'})
+        if tax != line.tax or (not historical and (uom.Description != line.uom
+                or line.source_id is not None or line.source_line_number is not None)):
             raise UserProblem('Настройки услуги изменились. Подготовьте новый preview.')
         evidence.extend((item.model_dump_json(), account.model_dump_json(), uom.model_dump_json(), tax.model_dump_json()))
         result.append({

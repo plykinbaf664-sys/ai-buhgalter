@@ -10,7 +10,7 @@ from pydantic import Field, WithJsonSchema, model_validator
 from app.domain import (InvoiceCommand, Label, Money, PreviewLineOverride, PreviewTaxRequest,
                         PreviewLineOrigin, PreparedInvoice, Quantity, ServicePeriod, ServiceSelection,
                         StrictModel, TaxRequest, UserProblem)
-from app.numbers import explicit_decimal
+from app.numbers import explicit_decimal, explicit_tax_rate, explicit_tax_treatment
 
 # Expose JSON numbers instead of Pydantic's Decimal string alternatives.
 # Exact Decimal bounds and precision are still checked at runtime.
@@ -193,6 +193,8 @@ def ground_intent(intent: InvoiceIntent, source: str, context: InvoiceDraft | No
             raise UserProblem("Сумма строки не совпала с сообщением.")
         if change.rate_evidence is not None and explicit_decimal(change.rate_evidence, places=3) != change.tax.rate:
             raise UserProblem("Ставка НДС не совпала с вашим сообщением. Укажите её явно.")
+        if change.tax is not None and change.tax.mode in ("outside_scope", "export") and explicit_tax_treatment(change.tax_evidence, source=source) != change.tax.mode:
+            raise UserProblem("Укажите налоговый режим явно.")
         if change.tax is not None and change.tax.query is not None and change.tax.query.casefold() not in source.casefold():
             raise UserProblem("Уточните название налогового профиля.")
     if intent.client is not None and intent.client.casefold() not in source.casefold():
@@ -204,6 +206,8 @@ def ground_intent(intent: InvoiceIntent, source: str, context: InvoiceDraft | No
             raise UserProblem("Не удалось однозначно определить компанию. Уточните её название.")
     for field in ("invoice_date", "service_period", "tax", "previous"):
         value = getattr(intent, field)
+        if field == "tax" and value is not None:
+            explicit_tax_treatment(value.evidence, source=source)
         if value is not None and value.evidence.casefold() not in source.casefold():
             updates = {}
             if context is not None:
@@ -319,7 +323,10 @@ def merge_intent(draft: InvoiceDraft, intent: InvoiceIntent, *, today: date | No
         services[target-1] = ServiceSelection(query=services[target-1].query, quantity=intent.quantity)
         values["services"] = tuple(services)
     if intent.tax is not None:
-        values["tax"] = TaxRequest(mode=intent.tax.mode, query=intent.tax.query)
+        treatment = explicit_tax_treatment(intent.tax.evidence)
+        rate = explicit_tax_rate(intent.tax.evidence) if treatment is None else None
+        values["tax"] = (TaxRequest(mode=treatment) if treatment else TaxRequest(mode="rate", rate=rate[0]) if rate
+                         else TaxRequest(mode=intent.tax.mode, query=intent.tax.query))
     initial_edit = bool(values["initial_overrides"] and not values["preview_overrides"])
     edits = {e.line_number: e for e in (values["initial_overrides"] if initial_edit else values["preview_overrides"])}
     seen = {}

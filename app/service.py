@@ -266,7 +266,13 @@ class InvoiceService:
             for selected, line in zip(selections, basis.preview.lines):
                 if selected.quantity is not None and selected.quantity != line.quantity:
                     raise ValueError("Provider changed requested quantity")
-            for line in basis.preview.lines:
+            edited_tax = {edit.line_number for edit in resolved.preview_overrides if edit.tax is not None}
+            from app.domain import tax_matches
+            for index, line in enumerate(basis.preview.lines, 1):
+                if index in edited_tax:
+                    continue
+                if command.tax.mode in ("rate", "outside_scope", "export", "profile") and not tax_matches(command.tax.explicit_choice(), line.tax):
+                    raise ValueError("Provider ignored requested tax treatment")
                 if command.tax.mode == "with_tax" and line.tax.rate == 0:
                     raise ValueError("Provider ignored requested tax treatment")
                 if command.tax.mode == "without_tax" and line.tax.rate != 0:

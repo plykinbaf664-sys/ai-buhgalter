@@ -128,8 +128,8 @@ class FirstBitProduction(FirstBitWrite):
         issuer=preview.issuer.model_copy(update={'tax_number':registration.TRNVAT})
         return InvoicePreview(**{**preview.model_dump(),'issuer':issuer})
 
-    async def _plan(self,preview,client_id,*,schema=None):
-        review=await super()._plan(preview,client_id,schema=schema)
+    async def _plan(self,preview,client_id,*,schema=None,explicit_tax_lines=()):
+        review=await super()._plan(preview,client_id,schema=schema,explicit_tax_lines=explicit_tax_lines)
         link,registration=await self._registration(preview)
         if preview.issuer.tax_number!=registration.TRNVAT:raise InvoiceConflict()
         refs=(AccountingReference(role='issuer:vat_registration',reference_id=str(registration.Ref_Key),

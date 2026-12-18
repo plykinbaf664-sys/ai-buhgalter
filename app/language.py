@@ -8,7 +8,7 @@ from pydantic import Field, model_validator
 from app.domain import PreviewLineOverride, PreviewTaxRequest, StrictModel, UserProblem
 from app.intent import (CalendarInput, IntentDraftMutation, IntentPreviewChange, IntentQuantity, IntentService, InvoiceIntent,
                         PeriodInput, PreviousInput, TaxInput)
-from app.numbers import explicit_decimal, explicit_tax_rate
+from app.numbers import explicit_decimal, explicit_tax_rate, explicit_tax_treatment
 
 
 def words(source: str):
@@ -264,11 +264,9 @@ def tax_clause_text(clause: str) -> str:
 def initial_tax_literal(clause: str) -> PreviewTaxRequest | None:
     """Recover only explicit VAT words inside the already-bound service clause."""
     text = tax_clause_text(clause)
-    if re.search(r"профил", text, re.I):
-        return None
-    rates = re.findall(r"\b(?:ндс|vat|налог\w*|ставк\w*)\s*[:=]?\s*(.+?)\s*(?:%|процент\w*)", text, re.I)
-    if len({explicit_decimal(value, places=3) for value in rates}) > 1:
-        raise UserProblem("Для услуги указаны разные ставки НДС. Уточните одну.")
+    treatment = explicit_tax_treatment(text)
+    if treatment:
+        return PreviewTaxRequest(mode=treatment)
     rate = explicit_tax_rate(text)
     if rate is not None:
         return PreviewTaxRequest(mode="rate", rate=rate[0])
@@ -563,8 +561,12 @@ class LanguageIntent(StrictModel):
                     description=description.strip().strip('«»"').strip()))
             else:
                 evidence = change.source_span.text(source)
-                literal_rate = explicit_tax_rate(evidence) if change.mode != "profile" else None
-                if not re.search(r"\b(?:ндс|vat|налог\w*)\b", evidence, re.I):
+                treatment = explicit_tax_treatment(evidence, source=source)
+                if treatment:
+                    changes.append(IntentPreviewChange(line_number=change.line_number, tax=PreviewTaxRequest(mode=treatment), tax_evidence=evidence))
+                    continue
+                literal_rate = explicit_tax_rate(evidence)
+                if literal_rate is None and not re.search(r"\b(?:ндс|vat|налог\w*)\b", evidence, re.I):
                     raise UserProblem("Укажите налог явно: например «НДС 5%» или «Без НДС».")
                 if change.mode == "without_tax" and literal_rate is None and not re.search(r"\bбез\s+(?:ндс|налог\w*)|\bno\s+vat\b", evidence, re.I):
                     raise UserProblem("Для освобождения от НДС укажите явно «Без НДС».")
@@ -616,7 +618,7 @@ class LanguageIntent(StrictModel):
                     line.tax.rate_span if line.tax else None, line.tax.profile_span if line.tax else None,
                     line.quantity.source_span if line.quantity else None):
                 if (span is not None and header_tax is not None and span.last_word < header_end
-                        and line.tax is not None and span in (line.tax.source_span, line.tax.rate_span)):
+                        and line.tax is not None and span in (line.tax.source_span, line.tax.rate_span, line.tax.profile_span)):
                     continue
                 if span is not None and not (line.service_span.last_word < span.first_word <= span.last_word < next_word):
                     raise UserProblem("Сумма или налог относятся к другой строке. Укажите параметры рядом с нужной услугой.")
@@ -649,11 +651,14 @@ class LanguageIntent(StrictModel):
                 tax_request = header_tax
             if line.tax is not None and tax_request is None:
                 evidence = line.tax.source_span.text(source)
-                rate = explicit_tax_rate(evidence)
-                if not re.search(r"\b(?:ндс|vat|налог\w*)\b", evidence, re.I):
+                treatment = explicit_tax_treatment(evidence, source=source)
+                rate = explicit_tax_rate(evidence) if not treatment else None
+                if not treatment and rate is None and not re.search(r"\b(?:ндс|vat|налог\w*)\b", evidence, re.I):
                     raise UserProblem("Укажите налог рядом с услугой.")
                 without = re.search(r"\bбез\s+(?:ндс|налог\w*)|\bno\s+vat\b", evidence, re.I)
-                if rate is not None:
+                if treatment:
+                    tax_request = PreviewTaxRequest(mode=treatment)
+                elif rate is not None:
                     tax_request = PreviewTaxRequest(mode="rate", rate=rate[0])
                 elif without:
                     tax_request = PreviewTaxRequest(mode="without_tax")
@@ -703,10 +708,13 @@ class LanguageIntent(StrictModel):
                 tax_request = None
                 if change.tax is not None:
                     tax_source = change.tax.source_span.text(source)
-                    literal_rate = explicit_tax_rate(tax_source)
-                    if not re.search(r"\b(?:ндс|vat|налог\w*)\b", tax_source, re.I):
+                    treatment = explicit_tax_treatment(tax_source, source=source)
+                    literal_rate = explicit_tax_rate(tax_source) if treatment is None else None
+                    if treatment:
+                        tax_request = PreviewTaxRequest(mode=treatment)
+                    elif literal_rate is None and not re.search(r"\b(?:ндс|vat|налог\w*)\b", tax_source, re.I):
                         raise UserProblem("Укажите налог явно: например «НДС 5%» или «Без НДС».")
-                    if literal_rate is not None:
+                    elif literal_rate is not None:
                         if change.tax.rate_span is not None:
                             rate_text = financial_span(source, change.tax.rate_span, "tax")
                             if explicit_decimal(re.sub(r"(?:%|процент\w*)$", "", rate_text).strip(), places=3) != literal_rate[0]:
@@ -837,7 +845,7 @@ preview edit between legacy fields. Each target is grounded in the current displ
 preview and each changed value must have its own source span. Never choose a target at random.
 If Draft.unresolved_line is set, service clarification replaces that line.
 with_tax is an explicit request for VAT, without_tax for no VAT, default for confirmed
-usual treatment. Never choose a rate. Named tax profile uses profile plus profile_span.
+usual treatment. Never choose a rate. Named tax profile uses profile plus profile_span. For explicit Out of Scope or Export (0%), use a profile span containing the user?s literal tax treatment, even without the word VAT. Preserve those words in source_span. For explicit VAT 5%, preserve the percentage in source_span.
 previous_hint_request last/previous_month/usual asks the adapter for previous context;
 never copy prices or rows from Draft to pretend to have read the previous document.
 Leave all unchanged *_change fields null. A new preview always requires human confirmation.

@@ -303,6 +303,40 @@ def test_initial_tax_can_be_clarified_before_preview_without_losing_amounts(flow
     assert bot.pending[123].prepared.preview.total == Decimal('2940')
 
 
+@pytest.mark.parametrize('voice', [False, True])
+def test_new_invoice_tax_with_existing_preview_is_initial_selection(flow, monkeypatch, voice):
+    from app.ai import Interpretation
+    from app.intent import InvoiceIntent, TaxInput
+    send(flow)
+    press(flow, button(flow))
+    bot = flow[0].app.state.bot
+    assert bot.pending[123].prepared.preview.total == Decimal('2940')
+    tax_evidence = 'НДС пять процентов' if voice else 'НДС 5%'
+    text = 'Сформируй новый счет для Synthetic, ' + tax_evidence
+    async def interpret(text, context):
+        return Interpretation(intent=InvoiceIntent(action='create', client='Synthetic', invoice_date=None,
+            service_period=None, services=(), lines_mode='keep', tax=TaxInput(evidence=tax_evidence, mode='with_tax', query=None),
+            previous=None, clarification=None), needs_confirmation=True)
+    monkeypatch.setattr(bot.interpreter, 'interpret', interpret)
+    if voice:
+        from types import SimpleNamespace
+        from app.voice import AudioFile, Transcript
+        async def download(voice):
+            return AudioFile(content=b'OggS'+b'OpusHead'+b'x'*32)
+        async def transcribe(audio):
+            return Transcript.model_validate({'text': text, 'logprobs': [{'token':'x','logprob':0.0}]})
+        monkeypatch.setattr(bot.telegram, 'download_voice', download)
+        bot.speech = SimpleNamespace(transcribe=transcribe)
+        assert flow[0].post('/telegram/webhook', json={'update_id':3,'message':{'message_id':3,
+            'from':{'id':123,'is_bot':False},'chat':{'id':123,'type':'private'},
+            'voice':{'file_id':'v','file_unique_id':'u','duration':5}}}).status_code == 200
+    else:
+        assert send(flow, text, 3).status_code == 200
+    assert bot.contexts[123].draft.tax.mode == 'rate'
+    assert bot.contexts[123].draft.tax.rate == Decimal(5)
+    assert not bot.contexts[123].draft.preview_overrides
+
+
 def test_only_common_historical_issuer_is_used_for_multi_service_proposal(data):
     data.records['Document_InventoryExpense'][1]['Entity_Key'] = ref(99)
     older = copy.deepcopy(data.records['Document_InventoryExpense'][1])

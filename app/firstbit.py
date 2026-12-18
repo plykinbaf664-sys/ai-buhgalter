@@ -23,7 +23,7 @@ from app.domain import (BackendFailure, BillingBasis, ClientCandidate, ClientCan
                         StrictModel, TaxProfile, UserProblem, WritesDisabled)
 from app.http import ExternalFailure, bounded_request, disable_wire_logs
 from app.validation import validate_json
-from app.domain import PreviewTaxRequest, tax_matches
+from app.domain import PreviewLineOverride, PreviewTaxRequest, tax_matches
 from app.domain import HistoricalSource, ServiceCandidates, ServiceChoiceRequired
 from app.company_names import exact_key, similarity
 from app.firstbit_write_schema import (
@@ -605,17 +605,11 @@ class FirstBit:
         if row.VATRate_Key not in vats:
             vats[row.VATRate_Key] = await self._record("Catalog_VATRates", row.VATRate_Key)
         vat = vats[row.VATRate_Key]
-        if vat.Calculated or sum((vat.Exempt, vat.Export, vat.OutOfScope)) > 1:
-            raise UserProblem("Не удалось подтвердить налоговую ставку. Подготовка счёта остановлена.")
-        treatment = ("exempt" if vat.Exempt else "outside_scope" if vat.OutOfScope else
-                     "standard" if vat.Rate > 0 else "zero_rated")
-        if (vat.Exempt or vat.OutOfScope or vat.Export) and vat.Rate != 0:
-            raise UserProblem("Налоговая ставка и режим НДС в 1С противоречат друг другу. Подготовка счёта остановлена.")
         uom_key = (row.UnitOfMeasure_Type, row.UnitOfMeasure)
         if uom_key not in uoms:
             uoms[uom_key] = await self._record(row.UnitOfMeasure_Type.removeprefix("StandardODATA."), row.UnitOfMeasure)
         uom = uoms[uom_key]
-        tax = TaxProfile(tax_id=str(vat.Ref_Key), label=vat.Description, treatment=treatment, rate=vat.Rate)
+        tax = self._tax_profile(vat)
         # Verify historical values BEFORE any human quantity edit. Never repair a bad source.
         line = InvoiceLine(service_id=str(item.Ref_Key), description=row.Content or item.Description,
             quantity=row.Quantity, uom=uom.Description, price=row.Price, tax=tax,
@@ -632,7 +626,7 @@ class FirstBit:
         if (vat.DeletionMark or vat.Calculated or sum((vat.Exempt, vat.Export, vat.OutOfScope)) > 1
                 or (vat.Exempt or vat.OutOfScope or vat.Export) and vat.Rate != 0):
             raise UserProblem("Налоговый профиль в 1С противоречив или недоступен.")
-        treatment = "exempt" if vat.Exempt else "outside_scope" if vat.OutOfScope else "standard" if vat.Rate > 0 else "zero_rated"
+        treatment = "exempt" if vat.Exempt else "outside_scope" if vat.OutOfScope else "export" if vat.Export else "standard" if vat.Rate > 0 else "zero_rated"
         return TaxProfile(tax_id=str(vat.Ref_Key), label=vat.Description, treatment=treatment, rate=vat.Rate)
 
     async def _preview_tax(self, request: PreviewTaxRequest, current: TaxProfile):
@@ -645,6 +639,9 @@ class FirstBit:
         filter = "DeletionMark eq false and Calculated eq false"
         if request.mode == "rate":
             filter += f" and Rate eq {request.rate} and Exempt eq false and OutOfScope eq false and Export eq false"
+        elif request.mode in ("outside_scope", "export"):
+            flag = "OutOfScope" if request.mode == "outside_scope" else "Export"
+            filter += f" and Rate eq 0 and {flag} eq true"
         elif request.mode == "without_tax":
             filter += " and Rate eq 0 and Exempt eq true and OutOfScope eq false and Export eq false"
         else:
@@ -658,6 +655,19 @@ class FirstBit:
         if len(matches) != 1:
             raise UserProblem("Налоговый профиль не найден однозначно в 1С. Уточните ставку или точное название профиля.")
         return matches[0]
+
+    async def _command_tax(self, command, lines):
+        request = command.tax.explicit_choice()
+        if request is None:
+            return lines
+        edited = {edit.line_number for edit in command.preview_overrides if edit.tax is not None}
+        result = []
+        for index, line in enumerate(lines, 1):
+            if index not in edited:
+                tax = await self._preview_tax(request, line.tax)
+                line = line.overridden(PreviewLineOverride(line_number=index, tax=request), tax)
+            result.append(line)
+        return result
 
     async def resolve_basis(self, command: ResolvedInvoiceCommand) -> BillingBasis:
         command = ResolvedInvoiceCommand.model_validate(command)
@@ -713,7 +723,7 @@ class FirstBit:
             line = await self._line(row, item, quantity=(selections[i].quantity
                 if selections and not expand else None), price_includes_tax=source.AmountVATIn, vats=vats, uoms=uoms)
             resolved_lines.append(InvoiceLine(**{**line.model_dump(), "source_id": str(source.Ref_Key)}))
-        lines = tuple(resolved_lines)
+        lines = tuple(await self._command_tax(command, resolved_lines))
         if len({e.line_number for e in command.preview_overrides}) != len(command.preview_overrides):
             raise UserProblem("Для строки заданы противоречивые ручные правки.")
         edited_lines = list(lines)
@@ -726,10 +736,6 @@ class FirstBit:
             tax = await self._preview_tax(edit.tax, line.tax) if edit.tax is not None else None
             edited_lines[edit.line_number - 1] = line.overridden(edit.user_edit(), tax)
         lines = tuple(edited_lines)
-        if command.tax.mode == "profile" or any(
-            command.tax.mode == "with_tax" and line.tax.rate == 0 or
-            command.tax.mode == "without_tax" and line.tax.rate != 0 for line in lines):
-            raise UserProblem("Запрошенный налоговый режим отличается от исторического. Нужна отдельная проверка 1С.")
         return await self._compose_basis(command, company, contract, source, lines)
 
     async def _resolve_selected_lines_basis(self, command, company, contract, vat_field: VATPriceField):
@@ -836,6 +842,7 @@ class FirstBit:
             line = await self._line(row, item, quantity=selection.quantity,
                                     price_includes_tax=source.AmountVATIn, vats=vats, uoms=uoms)
             lines.append(InvoiceLine(**{**line.model_dump(), "source_id": str(source.Ref_Key)}))
+        lines = await self._command_tax(command, lines)
         edits = {edit.line_number: edit for edit in command.preview_overrides}
         if len(edits) != len(command.preview_overrides):
             raise UserProblem("Для строки заданы противоречивые правки.")
@@ -852,10 +859,6 @@ class FirstBit:
                 raise UserProblem("Источник или номер исторической строки изменился. Значения не перенесены.")
             tax = await self._preview_tax(edit.tax, line.tax) if edit.tax else None
             lines[index - 1] = line.overridden(edit.user_edit(), tax)
-        if command.tax.mode == "profile" or any(
-                command.tax.mode == "with_tax" and line.tax.rate == 0 or
-                command.tax.mode == "without_tax" and line.tax.rate != 0 for line in lines):
-            raise UserProblem("Укажите налог отдельно по строкам и проверьте профиль 1С.")
         primary = unique_sources[0]
         return await self._compose_basis(command, company, contract, primary, tuple(lines), sources=tuple(unique_sources))
 
@@ -911,6 +914,7 @@ class FirstBit:
             for row in selected_rows:
                 line = await self._line(row, item, quantity=selection.quantity, price_includes_tax=source.AmountVATIn, vats=vats, uoms=uoms)
                 lines.append(InvoiceLine(**{**line.model_dump(), "source_id": str(source.Ref_Key)}))
+        lines = await self._command_tax(command, lines)
         edits = {e.line_number: e for e in command.preview_overrides}
         if len(lines) > 20:
             raise UserProblem("В историческом образце больше 20 строк. Уточните состав услуг.")
@@ -922,10 +926,6 @@ class FirstBit:
                 raise UserProblem("Источник или номер исторической строки изменился. Значения не перенесены.")
             tax = await self._preview_tax(edit.tax, line.tax) if edit.tax else None
             lines[index - 1] = line.overridden(edit.user_edit(), tax)
-        if command.tax.mode == "profile" or any(
-                command.tax.mode == "with_tax" and line.tax.rate == 0 or
-                command.tax.mode == "without_tax" and line.tax.rate != 0 for line in lines):
-            raise UserProblem("Укажите налог отдельно по строкам и проверьте профиль 1С.")
         return await self._compose_basis(command, company, contract, primary, tuple(lines), sources=tuple(sources))
 
     async def _compose_basis(self, command, company, contract, source, lines, *, sources=()):

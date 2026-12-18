@@ -70,20 +70,35 @@ class ServiceCandidates(StrictModel):
 
 
 class TaxRequest(StrictModel):
-    mode: Literal["default", "with_tax", "without_tax", "profile"] = "default"
+    mode: Literal["default", "with_tax", "without_tax", "profile", "rate", "outside_scope", "export"] = "default"
     query: Label | None = None
+    rate: Decimal | None = Field(default=None, ge=0, le=100, decimal_places=3)
+
+    @model_serializer(mode="wrap")
+    def serialize_rate(self, handler):
+        data = handler(self)
+        if self.rate is None:
+            data.pop("rate", None)
+        return data
 
     @model_validator(mode="after")
     def profile_query(self):
         if (self.mode == "profile") != (self.query is not None):
             raise ValueError("A named tax profile requires a query")
+        if (self.mode == "rate") != (self.rate is not None):
+            raise ValueError("An explicit tax rate requires its value")
         return self
+
+    def explicit_choice(self):
+        if self.mode != "default":
+            return PreviewTaxRequest(mode=self.mode, rate=self.rate, query=self.query)
+        return None
 
 
 class TaxProfile(StrictModel):
     tax_id: Label
     label: Label
-    treatment: Literal["standard", "zero_rated", "exempt", "outside_scope"]
+    treatment: Literal["standard", "zero_rated", "exempt", "outside_scope", "export"]
     rate: Decimal = Field(ge=0, le=100, decimal_places=3)
 
     @model_validator(mode="after")
@@ -94,7 +109,7 @@ class TaxProfile(StrictModel):
 
 
 class PreviewTaxRequest(StrictModel):
-    mode: Literal["rate", "without_tax", "with_tax", "profile"]
+    mode: Literal["rate", "without_tax", "with_tax", "profile", "outside_scope", "export"]
     rate: Decimal | None = Field(default=None, ge=0, le=100, decimal_places=3)
     query: Label | None = None
 
@@ -133,6 +148,8 @@ class ResolvedPreviewLineOverride(PreviewLineOverride):
 
 
 def tax_matches(request: PreviewTaxRequest, profile: TaxProfile) -> bool:
+    if request.mode in ("outside_scope", "export"):
+        return profile.treatment == request.mode
     if request.mode == "rate":
         return profile.rate == request.rate and profile.treatment == ("standard" if request.rate else "zero_rated")
     if request.mode == "without_tax":
@@ -483,7 +500,12 @@ class PreparedInvoice(StrictModel):
                 if (selected.service_id != line.service_id or
                         selected.quantity is not None and selected.quantity != line.quantity):
                     raise ValueError("Preview service differs from request")
-        for line in self.preview.lines:
+        edited_tax = {edit.line_number for edit in self.request.preview_overrides if edit.tax is not None}
+        for index, line in enumerate(self.preview.lines, 1):
+            if index in edited_tax:
+                continue
+            if self.request.tax.mode in ("rate", "outside_scope", "export", "profile") and not tax_matches(self.request.tax.explicit_choice(), line.tax):
+                raise ValueError("Preview tax differs from request")
             if self.request.tax.mode == "with_tax" and line.tax.rate == 0:
                 raise ValueError("Preview tax differs from request")
             if self.request.tax.mode == "without_tax" and line.tax.rate != 0:

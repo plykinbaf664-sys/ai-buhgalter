@@ -132,8 +132,9 @@ class FakeOneC:
             if len(candidates) != 1:
                 raise UserProblem("Уточните допустимый режим без НДС в 1С.")
             tax_id = candidates[0].tax_id
-        elif command.tax.mode == "profile":
-            candidates = [item for item in self.taxes.values() if item.label.casefold() == command.tax.query.casefold()]
+        elif command.tax.mode in ("rate", "profile", "outside_scope", "export"):
+            from app.domain import tax_matches
+            candidates = [item for item in self.taxes.values() if tax_matches(command.tax.explicit_choice(), item)]
             if len(candidates) != 1:
                 raise UserProblem("Налоговый профиль не найден или неоднозначен. Уточните режим.")
             tax_id = candidates[0].tax_id

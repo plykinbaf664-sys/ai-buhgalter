@@ -38,6 +38,7 @@ TAXES = (
     TaxProfile(tax_id="test-vat-5", label="VAT 5% (test)", treatment="standard", rate=Decimal("5")),
     TaxProfile(tax_id="test-no-vat", label="Без НДС / Outside scope (test)", treatment="outside_scope", rate=Decimal("0")),
     TaxProfile(tax_id="test-zero", label="Zero rated (test)", treatment="zero_rated", rate=Decimal("0")),
+    TaxProfile(tax_id="test-export", label="Export (0%) (test)", treatment="export", rate=Decimal("0")),
     TaxProfile(tax_id="test-exempt", label="Exempt (test)", treatment="exempt", rate=Decimal("0")),
 )
 ISSUER = PartyDetails(name="Example Accounting FZ-LLC (TEST)", address="Suite 101, Example Test Building, Dubai, UAE",

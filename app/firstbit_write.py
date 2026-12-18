@@ -413,10 +413,15 @@ class FirstBitWrite(FirstBit):
                 if row.model_extra[extra] != cache[identity]:
                     raise ValueError('FirstBit inventory display differs from its catalog reference')
 
-    async def _plan(self, preview, client_id, *, schema: WriteSchema | None = None):
+    async def _plan(self, preview, client_id, *, schema: WriteSchema | None = None, explicit_tax_lines=()):
         schema = schema if schema is not None else await self._schema()
         from app.firstbit_catalog import CATALOG_REFERENCE, accounting_rows
         catalog = preview.reference == CATALOG_REFERENCE
+        if preview.execution_review is not None:
+            explicit_tax_lines = tuple(next((json.loads(ref.reference_id)
+                for ref in preview.execution_review.references if ref.role == 'header:ExplicitVATLines'), []))
+        if any(type(index) is not int or not 1 <= index <= len(preview.lines) for index in explicit_tax_lines):
+            raise InvoiceConflict()
         history = preview.historical_proposal
         if history is None:
             raise UserProblem('Запись заблокирована: поставщик договора и образца должен совпадать.')
@@ -450,7 +455,8 @@ class FirstBitWrite(FirstBit):
                 raise UserProblem('Режим цены исторического образца изменился. Подготовьте новый preview.')
             if (str(source.Company_Key) != client_id or str(source.Contract_Key) != history.contract_id
                     or str(source.Entity_Key) != history.entity_id
-                    or source.TransactionType != 'SaleToCustomer' or source.TaxationVAT != 'TaxableByVAT'
+                    or source.TransactionType != 'SaleToCustomer' or source.TaxationVAT not in (
+                        ('TaxableByVAT', 'ForExport', 'NotTaxableByVAT') if explicit_tax_lines else ('TaxableByVAT',))
                     or source.TermsAndConditions or source.DeliveryTerms_Key != ZERO
                     or len(source.PaymentTermsStages) != 1):
                 raise UserProblem('Учётная структура образца пока не поддерживается для безопасной записи.')
@@ -463,7 +469,8 @@ class FirstBitWrite(FirstBit):
                     or stage.BlockShipping or stage.BlockSupplying or stage.Amount != source.DocumentAmount):
                 raise UserProblem('Для этих условий оплаты требуется штатное заполнение в 1С.')
             if any(getattr(source, key) != getattr(primary, key) for key in (*HEADER_REFS, *OPTIONAL_HEADER_REFS, *HEADER_VALUES,
-                    'DocumentCurrency_Key', 'AccountingCurrency_Key', 'NationalCurrency_Key')):
+                    'DocumentCurrency_Key', 'AccountingCurrency_Key', 'NationalCurrency_Key')
+                    if key != 'TaxInvoiceIsRequired' or not explicit_tax_lines):
                 raise UserProblem('Учётные реквизиты источников различаются. Запись заблокирована.')
             if schema.vat_price_field == CURRENT_VAT_PRICE_FIELD:
                 await self._verify_inventory_display(source, display_cache)
@@ -489,21 +496,36 @@ class FirstBitWrite(FirstBit):
                 raise UserProblem('Банковский счёт образца не подходит поставщику, валюте или дате.')
         for key in ('DocumentCurrency_Key', 'AccountingCurrency_Key', 'NationalCurrency_Key'):
             references.append(AccountingReference(role=key, reference_id=str(getattr(primary, key)), label=preview.currency))
-        for key in HEADER_VALUES:
-            references.append(AccountingReference(role='header:'+key, reference_id=json.dumps(getattr(primary,key)), label=key))
+        header_position = len(references)
         uom_types = []
         catalog_rows = []
         if catalog:
             catalog_rows, catalog_evidence = await accounting_rows(self, preview, primary)
             evidence.extend(catalog_evidence)
+        elif explicit_tax_lines:
+            selected = tuple(preview.lines[index - 1] for index in explicit_tax_lines)
+            mapped_rows, mapped_evidence = await accounting_rows(self, preview, primary, historical=True, lines=selected)
+            mapped_accounting = dict(zip(explicit_tax_lines, mapped_rows))
+            evidence.extend(mapped_evidence)
         for index, line in enumerate(preview.lines, 1):
             source = sources[line.source_id or history.source_id]
             matches = [row for row in source.Inventory if row.LineNumber == line.source_line_number] if not catalog else []
             if not catalog and (len(matches) != 1 or str(matches[0].Item_Key) != line.service_id):
                 raise UserProblem('Источник строки изменён. Запись заблокирована.')
             row = SimpleNamespace(**catalog_rows[index - 1]) if catalog else matches[0]
-            if not catalog and str(row.VATRate_Key) != line.tax.tax_id:
-                raise UserProblem('Изменённый налог требует штатной проверки заполнения в 1С. Запись заблокирована.')
+            if not catalog:
+                profile = self._tax_profile(await self._record('Catalog_VATRates', line.tax.tax_id))
+                legacy_export = (preview.execution_review is not None and line.tax.treatment == 'zero_rated'
+                    and profile.treatment == 'export' and profile.model_copy(update={'treatment': 'zero_rated'}) == line.tax)
+                if profile != line.tax and not legacy_export:
+                    raise UserProblem('Налоговый профиль изменился. Подготовьте новый preview.')
+                if str(row.VATRate_Key) != line.tax.tax_id:
+                    if index not in explicit_tax_lines:
+                        raise UserProblem('Налоговая правка не входит в проверенный учётный план.')
+                if index in explicit_tax_lines:
+                    mapping = mapped_accounting[index]
+                    row = SimpleNamespace(**{**row.model_dump(), **{key: mapping[key] for key in
+                        (*LINE_GL, 'BusinessActivity_Key', 'ExpenseItem_Key', 'IncomeItem_Key')}})
             for key in LINE_GL:
                 await reference(f'line:{index}:{key}', 'ChartOfAccounts_GeneralChartOfAccounts', getattr(row, key))
             for key, entity in LINE_REFS.items():
@@ -513,6 +535,12 @@ class FirstBitWrite(FirstBit):
 
             references.append(AccountingReference(role=f'line:{index}:UnitOfMeasure', reference_id=str(row.UnitOfMeasure), label=line.uom))
             uom_types.append(row.UnitOfMeasure_Type)
+        references[header_position:header_position] = [AccountingReference(role='header:'+key,
+            reference_id=json.dumps(True if key == 'TaxInvoiceIsRequired' and explicit_tax_lines else getattr(primary,key)),
+            label=key) for key in HEADER_VALUES]
+        if explicit_tax_lines:
+            references.append(AccountingReference(role='header:ExplicitVATLines', reference_id=json.dumps(explicit_tax_lines),
+                label='Explicit reviewed VAT profiles'))
         try:
             review = ExecutionReview(policy=('catalog_services_v1' if catalog else 'standalone_invoice_from_historical_v2' if source_links
                 else 'confirmed_historical_carryover_v1'), schema_sha256=self.schema_sha256,
@@ -573,7 +601,13 @@ class FirstBitWrite(FirstBit):
         basis = await super()._compose_basis(*args, **kwargs)
         try:
             candidate = await self._prepare_preview(basis.preview)
-            review = await self._plan(candidate, basis.client_id)
+            command = args[0]
+            line_edits = {edit.line_number: edit.tax for edit in command.preview_overrides if edit.tax is not None}
+            explicit_tax_lines = tuple(index for index, line in enumerate(candidate.lines, 1)
+                if (request := line_edits.get(index, command.tax.explicit_choice())) is not None
+                and request.mode in ('rate', 'profile', 'outside_scope', 'export')
+                and (line.tax.treatment in ('outside_scope', 'export') or line.tax.rate == 5))
+            review = await self._plan(candidate, basis.client_id, explicit_tax_lines=explicit_tax_lines)
             preview = InvoicePreview(**{**candidate.model_dump(), 'execution_review': review})
         except UserProblem as exc:
             preview = InvoicePreview(**{**basis.preview.model_dump(), 'write_blocker': str(exc)})

@@ -24,7 +24,7 @@ from app.voice import SpeechToText, UncertainTranscript
 from app.intent import (InvoiceDraft, InvoiceIntent, IntentPreviewChange, apply_draft_mutations,
                         merge_intent)
 from app.domain import PreviewTaxRequest
-from app.numbers import explicit_decimal, explicit_tax_rate
+from app.numbers import explicit_decimal, explicit_tax_rate, explicit_tax_treatment
 from app.language import explicit_line_target, normalize_request_text, company_search_phrase, service_refinement_phrase
 from app.operations import StoredOperation
 from app.presentation import message_chunks, preview_text
@@ -1149,14 +1149,21 @@ class Bot:
                     notice = "Применил однозначные правки. Уточните только эту часть:\n" + "\n".join(issues) + "\n\n"
                     result = ConfirmationPrompt(text=notice + result.text, reply_markup=result.reply_markup) if isinstance(result, ConfirmationPrompt) else result
                 return result
-            if (intent.tax is not None and intent.tax.mode != "default" and context is not None
+            new_scope = re.search(r"\b(?:нов\w*|друг\w*)\s+сч[её]т\b|"
+                r"\b(?:сформир\w*|созд\w*|выстав\w*|подготов\w*|сдела\w*)\b.*\bсч[её]т\b|"
+                r"\b(?:для|компани\w*|клиент\w*|контрагент\w*)\b|\b(?:new|another)\s+invoice\b", text, re.I)
+            new_invoice = intent.action == "create" and (intent.client is not None or new_scope)
+            if (intent.tax is not None and intent.tax.mode != "default" and context is not None and not new_invoice
                     and (context.prepared is not None or context.draft.initial_overrides)
                     and getattr(self.service.onec, "preview_only", False) is True):
                 tax = intent.tax
                 request = PreviewTaxRequest(mode=tax.mode, query=tax.query)
                 rate_evidence = None
-                literal_rate = explicit_tax_rate(tax.evidence) if not re.search(r"профил", tax.evidence, re.I) else None
-                if literal_rate is not None:
+                treatment = explicit_tax_treatment(tax.evidence, source=text)
+                literal_rate = explicit_tax_rate(tax.evidence) if not treatment else None
+                if treatment:
+                    request = PreviewTaxRequest(mode=treatment)
+                elif literal_rate is not None:
                     rate, rate_evidence = literal_rate
                     request = PreviewTaxRequest(mode="rate", rate=rate)
                 elif tax.mode == "without_tax" and not re.search(r"\bбез\s+(?:ндс|налог\w*)|\bno\s+vat\b", tax.evidence, re.I):
@@ -1173,9 +1180,6 @@ class Bot:
             if intent.preview_changes:
                 # The model may label an explicit field patch as "create" even with a
                 # prepared local draft. Repair only the action, never values or scope.
-                new_scope = re.search(r"\b(?:нов\w*|друг\w*)\s+сч[её]т\b|"
-                    r"\b(?:сформир\w*|созд\w*|выстав\w*|подготов\w*|сдела\w*)\b.*\bсч[её]т\b|"
-                    r"\b(?:для|компани\w*|клиент\w*|контрагент\w*)\b", text, re.I)
                 if (intent.action == "create" and intent.client is None and context is not None
                         and (context.prepared is not None or context.draft.initial_overrides) and not new_scope):
                     intent = InvoiceIntent.model_validate({**intent.model_dump(), "action": "edit"})

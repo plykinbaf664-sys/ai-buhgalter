@@ -143,6 +143,8 @@ silently omit a change. An unchanged price is not an operation.
 Quantity source_span contains ONLY the explicit number words/digits; value matches it.
 price_span contains ONLY an explicit NET UNIT price number, never a row number or total.
 tax.source_span contains only explicit VAT words. Leave unspecified fields null.
+For Out of Scope and Export (0%), use mode=profile with the exact treatment words
+in profile_span and source_span, including the percentage for Export if stated.
 Service and description spans contain literal user words only. Do not translate names.
 For a request for another invoice, a date-only change, whole-document tax, or a
 request outside line editing return action=other and no draft_changes.
@@ -184,7 +186,7 @@ def repair_preview_extraction(result: PreviewEditRequest, source: str) -> Previe
             if re.fullmatch(r"(?:пункт\w*|строк\w*|позици\w*|цен\w*|(?:ндс|vat)(?:\s+\d+(?:[.,]\d+)?\s*%)?|налог\w*|колич\w*)", target, re.I):
                 changes[index] = DraftLineChange.model_validate({**change.model_dump(), "target_span": row_span})
     rates = list(re.finditer(r"\b(?:НДС|VAT)\s*(\d+(?:[.,]\d+)?)\s*%", source, re.I))
-    if len(rates) == 1 and changes:
+    if len(rates) == 1 and changes and not re.search(r"\bout\s+of\s+scope\b|\bexport\b|\bэкспорт\w*\b|\bаут\s+оф\s+скоуп\b", source, re.I):
         rate = rates[0]
         tax_span = _word_span(source, rate.start(), rate.end())
         rate_span = _word_span(source, rate.start(1), rate.end())

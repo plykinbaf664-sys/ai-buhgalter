@@ -57,12 +57,14 @@ def historical_preview_text(preview: InvoicePreview) -> str:
     if preview.service_period:
         parts.append(f"Период услуги: {preview.service_period.month:02d}.{preview.service_period.year}")
     parts.append(f"Договор: {source.contract_name}")
+    if preview.price_includes_tax:
+        parts.append("Цены образца включают НДС")
     if source.contract_entity_id is not None:
         parts.append(f"Организация договора: {source.contract_entity_name}. Проверьте поставщика выше перед подтверждением.")
     for i, line in enumerate(preview.lines, 1):
         price_mode = "с НДС" if line.price_includes_tax else "без НДС"
         tax_text = (f"НДС {quantity(line.tax.rate)}%: {money(line.tax_amount)} {preview.currency}"
-                    if line.tax.rate else "Без НДС")
+                    if line.tax.rate else f"{line.tax.label}: {money(line.tax_amount)} {preview.currency}")
         parts.extend(("", f"Пункт {i}. {line.description}",
             f"{quantity(line.quantity)} {line.uom} × {money(line.price)} {preview.currency} ({price_mode})",
             f"{tax_text}; итого: {money(line.total)} {preview.currency}"))
