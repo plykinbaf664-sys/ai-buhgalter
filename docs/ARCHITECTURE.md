@@ -57,11 +57,14 @@ Webhook receipts have a hard capacity without eviction; gate contention returns 
 
 `app/builder_store.py` checkpoints unconfirmed catalogue input for a real writer
 with a journal, under its private sibling `invoice-builders/` directory. Typed
-checkpoints preserve explicit client, catalogue, rows, prices and input step for
-one hour of inactivity. Each file is private and atomically replaced. Restoring
+checkpoints preserve explicit client, catalogue, completed rows with their tax
+choices, and the pending service, price and quantity for one hour of inactivity.
+Each file is private and atomically replaced. Restoring
 uses wall-clock expiry and a fresh menu token; confirmations and webhook receipts
 are never restored by this store. Cancel or successful preview removes the input
-checkpoint. `/retry` in the builder repeats a failed preparation with saved rows;
-it cannot confirm or create a document.
+checkpoint. `/retry` restores the current input prompt including the tax choice,
+or repeats a failed preparation with saved rows. Older completed rows without an
+explicit tax choice retain their original request/default behavior. Confirmation
+and creation enter the existing prepared-operation workflow.
 
 Do not add workers, provider-side transactional uniqueness claims or a new invoice engine based only on old proposed architecture notes. Local confirmed-operation persistence exists; provider-side guarantees and actual real write/PDF verification remain milestones in [PROJECT_CONTEXT](PROJECT_CONTEXT.md).

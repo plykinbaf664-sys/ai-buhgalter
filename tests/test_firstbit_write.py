@@ -434,7 +434,8 @@ def test_application_confirm_restart_retry_keeps_one_draft_and_tells_the_truth(t
         for number, value in ((12, '1200'), (13, '2')):
             assert client.post('/telegram/webhook', headers=headers, json=text_update(number, value)).status_code == 200
         assert fixture.posts == 0
-        click(14, f'build:{builder.token}:done')
+        click(14, f'build:{builder.token}:taxvat')
+        click(15, f'build:{builder.token}:done')
         prompt = next(body for body in reversed(messages) if body.get('reply_markup'))
         button = prompt['reply_markup']['inline_keyboard'][0][0]
         assert 'черновик' in button['text']

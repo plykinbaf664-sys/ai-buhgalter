@@ -5,7 +5,7 @@ import secrets
 import tempfile
 import time
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 
 from app.domain import StrictModel
 from app.invoice_builder import InvoiceBuilder
@@ -15,6 +15,17 @@ class Checkpoint(StrictModel):
     owner: int = Field(gt=0, lt=2**52)
     expires_at: float
     builder: InvoiceBuilder
+
+    @model_validator(mode='after')
+    def pending_quantity_has_service_and_price(self):
+        builder = self.builder
+        if builder.quantity is not None and (
+            builder.selected is None or not 0 <= builder.selected < len(builder.catalog.services)
+            or builder.price is None or builder.price.price is None
+            or builder.price.line_number != len(builder.rows) + 1
+        ):
+            raise ValueError('Pending quantity requires a selected service and its explicit price')
+        return self
 
 
 class BuilderStore:

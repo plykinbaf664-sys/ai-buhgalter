@@ -985,6 +985,8 @@ class Bot:
                 if re.fullmatch(r'/retry(?:@[A-Za-z0-9_]+)?', text):
                     builder = self.builders[uid]
                     if builder.selected is not None:
+                        if builder.quantity is not None:
+                            return self.builder_tax_prompt(uid)
                         return ('Введите цену без НДС выбранной услуги.' if builder.price is None
                                 else 'Введите количество выбранной услуги. Введённая цена сохранена.')
                     if builder.preview_failed:
@@ -1277,7 +1279,8 @@ class Bot:
         if builder.rows:
             buttons.append([InlineButton(text="Подтвердить состав → Preview", callback_data=f"build:{builder.token}:done")])
         buttons.append([InlineButton(text="Отмена", callback_data=f"build:{builder.token}:cancel")])
-        summary = "\n".join(f"{i}. {row.query[:100]} — {row.quantity} × {edit.price} {builder.catalog.currency}"
+        summary = "\n".join(f"{i}. {row.query[:100]} — {row.quantity} × {edit.price} {builder.catalog.currency}, "
+            f"{self.builder_tax_label(edit.tax or builder.command.tax.explicit_choice())}"
             for i, (row, edit) in enumerate(zip(builder.rows, builder.edits), 1))
         heading = (f"Поиск «{builder.query}»: найдено {len(indexes)}." if builder.query else "Поиск услуги."
                    ) if builder.view == 'search' else (
@@ -1290,16 +1293,51 @@ class Bot:
         return ConfirmationPrompt(text=(f"Счёт: {builder.command.client}, {builder.command.invoice_date or builder.command.period}.\n"
             + heading + "\nНапишите часть названия услуги, например cert, AML или сертификат, либо нажмите кнопку услуги.\n"
             + ("\nВыбрано:\n" + summary + "\n" if summary else "")
-            + "\nЦену и количество задаёте вы. НДС по умолчанию — 5%."),
+            + "\nУкажите цену, количество и налог для каждой услуги."),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+    @staticmethod
+    def builder_tax_label(tax):
+        if tax is None:
+            return "Налог по умолчанию"
+        if tax.mode == "rate":
+            return f"VAT {tax.rate:f}%"
+        if tax.mode == "profile":
+            return tax.query
+        return {"outside_scope": "Out of Scope", "export": "Export (0%)",
+                "without_tax": "Без НДС", "with_tax": "С НДС"}[tax.mode]
+
+    def builder_tax_choices(self, builder):
+        choices = {"vat": PreviewTaxRequest(mode="rate", rate=Decimal("5")),
+                   "outside": PreviewTaxRequest(mode="outside_scope"),
+                   "export": PreviewTaxRequest(mode="export")}
+        requested = builder.command.tax.explicit_choice()
+        if requested is not None and requested not in choices.values():
+            choices["requested"] = requested
+        return choices
+
+    def builder_tax_prompt(self, uid):
+        builder = self.builders[uid]
+        builder.token = secrets.token_hex(16)
+        builder.expires_at = time.monotonic() + 3600
+        self.save_builder(uid)
+        buttons = [[InlineButton(text=self.builder_tax_label(tax)[:64],
+            callback_data=f"build:{builder.token}:tax{key}")]
+            for key, tax in self.builder_tax_choices(builder).items()]
+        buttons.append([InlineButton(text="Отмена", callback_data=f"build:{builder.token}:cancel")])
+        item = builder.catalog.services[builder.selected]
+        return ConfirmationPrompt(text=f"{item.display_name}\n"
+            f"{builder.quantity} × {builder.price.price} {builder.catalog.currency}\n"
+            "Выберите налог для этой услуги.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
     async def builder_callback(self, callback, request_id):
         uid = callback.sender.id
-        match = re.fullmatch(r"build:([a-f0-9]{32}):(item\d+|page\d+|done|cancel|search|all|home)", callback.data)
+        match = re.fullmatch(r"build:([a-f0-9]{32}):(item\d+|page\d+|done|cancel|search|all|home|tax(?:vat|outside|export|requested))", callback.data)
         builder = self.builders.get(uid)
         if (not match or builder is None or builder.expires_at < time.monotonic()
                 or not hmac.compare_digest(match[1], builder.token)):
-            raise UserProblem("Эта кнопка устарела. Используйте последнее меню услуг или начните новый запрос.")
+            raise UserProblem("Эта кнопка устарела. Используйте последнее меню услуг или /retry, чтобы восстановить сохранённый ввод.")
         action = match[2]
         if action == "cancel":
             self.builders.pop(uid)
@@ -1307,8 +1345,25 @@ class Bot:
                 self.builder_store.delete(uid)
             self.contexts.pop(uid, None)
             return "Набор счёта отменён."
+        if action.startswith("tax"):
+            tax = self.builder_tax_choices(builder).get(action[3:])
+            if builder.selected is None or builder.price is None or builder.quantity is None or tax is None:
+                raise UserProblem("Выбор налога сейчас недоступен.")
+            item = builder.catalog.services[builder.selected]
+            row = ServiceSelection(query=item.display_name, quantity=builder.quantity)
+            edit = PreviewLineOverride(**{**builder.price.model_dump(), "tax": tax})
+            builder.rows += (row,)
+            builder.edits += (edit,)
+            builder.ids += (item.service_id,)
+            builder.selected = None
+            builder.price = None
+            builder.quantity = None
+            builder.view = 'home'
+            builder.query = ''
+            builder.page = 0
+            return self.builder_menu(uid)
         if builder.selected is not None:
-            raise UserProblem("Сначала укажите цену и количество выбранной услуги.")
+            raise UserProblem("Сначала укажите цену, количество и налог выбранной услуги.")
         if action in ('search', 'all', 'home'):
             builder.view = action
             builder.query = ''
@@ -1371,6 +1426,8 @@ class Bot:
             builder.query = query
             builder.page = 0
             return self.builder_menu(uid)
+        if builder.quantity is not None:
+            raise UserProblem("Выберите налог кнопкой или отправьте /retry.")
         number = explicit_decimal(text, places=2 if builder.price is None else 3)
         try:
             if builder.price is None:
@@ -1379,18 +1436,10 @@ class Bot:
                 self.save_builder(uid)
                 return "Введите количество, например 1 или 2,5."
             item = builder.catalog.services[builder.selected]
-            row = ServiceSelection(query=item.display_name, quantity=number)
+            builder.quantity = ServiceSelection(query=item.display_name, quantity=number).quantity
         except ValidationError:
             raise UserProblem("Укажите допустимое число: цена неотрицательная, количество больше нуля.") from None
-        builder.rows += (row,)
-        builder.edits += (builder.price,)
-        builder.ids += (item.service_id,)
-        builder.selected = None
-        builder.price = None
-        builder.view = 'home'
-        builder.query = ''
-        builder.page = 0
-        return self.builder_menu(uid)
+        return self.builder_tax_prompt(uid)
 
     async def prepare_command(self, uid: int, command: InvoiceCommand, request_id: str,
                               context: DraftContext | None = None) -> ConfirmationPrompt:

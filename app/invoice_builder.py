@@ -3,7 +3,7 @@ from difflib import SequenceMatcher
 from typing import Literal
 from pydantic import Field, ConfigDict, model_validator
 from app.company_names import tokens
-from app.domain import StrictModel, InvoiceCommand, ResolvedService, ServiceSelection, PreviewLineOverride
+from app.domain import StrictModel, InvoiceCommand, ResolvedService, ServiceSelection, PreviewLineOverride, Quantity
 
 
 class InvoiceCatalog(StrictModel):
@@ -33,6 +33,7 @@ class InvoiceBuilder(StrictModel):
     query: str = Field(default='', max_length=200)
     selected: int | None = None
     price: PreviewLineOverride | None = None
+    quantity: Quantity | None = None
     rows: tuple[ServiceSelection, ...] = ()
     edits: tuple[PreviewLineOverride, ...] = ()
     ids: tuple[str, ...] = ()

@@ -72,7 +72,9 @@ def flow(monkeypatch, request):
     vat = fixture.records["Catalog_VATRates"][0]
     fixture.records["Catalog_VATRates"].extend([
         {**vat, "Ref_Key": ref(13), "Description": "Synthetic zero", "Rate": "0"},
-        {**vat, "Ref_Key": ref(14), "Description": "Synthetic exempt", "Rate": "0", "Exempt": True}])
+        {**vat, "Ref_Key": ref(14), "Description": "Synthetic exempt", "Rate": "0", "Exempt": True},
+        {**vat, "Ref_Key": ref(83), "Description": "Out of Scope", "Rate": "0", "OutOfScope": True},
+        {**vat, "Ref_Key": ref(84), "Description": "Export (0%)", "Rate": "0", "Export": True}])
     sent, outputs, ai_calls = [], deque(), []
     audio = b"OggS" + b"\0" * 24 + b"OpusHead" + b"\0" * 32
     controls = {"voice_text": ""}
@@ -229,11 +231,27 @@ def test_catalog_builder_collects_price_and_quantity_before_preview(flow):
     send(flow, 'payroll')
     old_token = builder.token
     press(flow, f"build:{builder.token}:item{payroll}")
+    press(flow, f"build:{builder.token}:taxvat")
+    assert not builder.rows and builder.price is None
     send(flow, "150")
     assert "количество" in flow["sent"][-1]["text"]
     send(flow, "0")
     assert bot.builders[123].price.price == 150 and not builder.rows
     send(flow, "2")
+    assert not builder.rows and builder.quantity == 2
+    tax_token = builder.token
+    assert [row[0]["text"] for row in flow["sent"][-1]["reply_markup"]["inline_keyboard"]][:3] == [
+        "VAT 5%", "Out of Scope", "Export (0%)"]
+    press(flow, f"build:{builder.token}:done")
+    assert not builder.rows and 123 not in bot.pending
+    send(flow, "/retry")
+    assert builder.token != tax_token
+    press(flow, f"build:{tax_token}:taxvat")
+    assert not builder.rows
+    tax_token = builder.token
+    press(flow, f"build:{tax_token}:taxvat")
+    press(flow, f"build:{tax_token}:taxvat")
+    assert len(builder.rows) == 1
     assert builder.rows[0].quantity == 2 and 123 not in bot.pending
     press(flow, f"build:{old_token}:done")
     assert 123 not in bot.pending
@@ -274,6 +292,54 @@ def test_catalog_builder_pages_include_all_active_services(flow):
     assert any(value.endswith(":item13") for value in callbacks)
 
 
+def test_catalog_builder_mixed_tax_and_preview_tax_only_edit(flow):
+    bot = flow["client"].app.state.bot
+    bot.service.onec.write_capable = True
+    send(flow, "Сформируй счёт для ООО Синтетика за сентябрь 2026")
+    press(flow, flow["sent"][-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+    builder = bot.builders[123]
+    for index, amount, quantity, choice in ((0, "100", "2", "vat"),
+                                            (1, "200", "3", "outside"),
+                                            (0, "300", "1", "export")):
+        press(flow, f"build:{builder.token}:item{index}")
+        send(flow, amount)
+        send(flow, quantity)
+        press(flow, f"build:{builder.token}:tax{choice}")
+    assert all(label in flow["sent"][-1]["text"] for label in ("VAT 5%", "Out of Scope", "Export (0%)"))
+    press(flow, f"build:{builder.token}:done")
+    original = prepared(flow)
+    assert [line.tax.treatment for line in original.preview.lines] == ["standard", "outside_scope", "export"]
+    assert original.preview.total == 1110
+    phrase = "У пункта 2 НДС 5%"
+    send(flow, phrase, [tax(phrase, "5%", 2)])
+    edited = prepared(flow)
+    assert edited.preview.total == 1140
+    assert edited.preview.lines[0] == original.preview.lines[0]
+    assert edited.preview.lines[2] == original.preview.lines[2]
+    old, new = original.preview.lines[1], edited.preview.lines[1]
+    assert (old.service_id, old.price, old.quantity, old.description) == (
+        new.service_id, new.price, new.quantity, new.description)
+    assert new.tax.rate == 5
+
+
+def test_catalog_builder_offers_additional_explicit_tax_profile(flow):
+    from app.domain import InvoiceCommand, TaxRequest
+    bot = flow["client"].app.state.bot
+    bot.service.onec.write_capable = True
+    send(flow, "Сформируй счёт для ООО Синтетика за сентябрь 2026")
+    press(flow, flow["sent"][-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+    builder = bot.builders[123]
+    builder.command = InvoiceCommand(**{**builder.command.model_dump(),
+        "tax": TaxRequest(mode="without_tax")})
+    press(flow, f"build:{builder.token}:item0")
+    send(flow, "100")
+    send(flow, "2")
+    assert "Без НДС" in [row[0]["text"] for row in flow["sent"][-1]["reply_markup"]["inline_keyboard"]]
+    press(flow, f"build:{builder.token}:taxrequested")
+    press(flow, f"build:{builder.token}:done")
+    assert prepared(flow).preview.lines[0].tax.treatment == "exempt"
+
+
 def test_builder_retry_retries_failed_preview_and_never_searches_commands(flow):
     from app.domain import WorkflowFailure
     bot=flow['client'].app.state.bot
@@ -287,6 +353,7 @@ def test_builder_retry_retries_failed_preview_and_never_searches_commands(flow):
     assert builder.price.price==1400 and builder.selected is not None and builder.query==''
     assert 'количество' in flow['sent'][-1]['text']
     send(flow,'2')
+    press(flow,f'build:{builder.token}:taxvat')
     original=bot.service.prepare;calls=[]
     async def unavailable_once(*args,**kwargs):
         calls.append(1)
@@ -331,6 +398,7 @@ def test_catalog_search_buttons_keep_identity_and_selected_rows(flow):
     press(flow, target)
     send(flow, '125')
     send(flow, '2')
+    press(flow, f'build:{builder.token}:taxvat')
     assert builder.ids == (builder.catalog.services[index].service_id,)
     assert builder.view == 'home' and builder.page == 0 and builder.query == ''
     send(flow, 'zzzzzzzz')

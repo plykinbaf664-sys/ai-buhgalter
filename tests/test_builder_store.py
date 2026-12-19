@@ -1,11 +1,13 @@
 import os
+import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 from app.bot import Bot
 from app.builder_store import BuilderStore
-from app.domain import InvoiceCommand,ResolvedService
+from app.domain import InvoiceCommand,ResolvedService,PreviewLineOverride
+from decimal import Decimal
 from app.invoice_builder import InvoiceBuilder,InvoiceCatalog
 
 
@@ -39,3 +41,26 @@ def test_checkpoint_owner_expiry_and_corrupt_input_fail_closed(tmp_path,monkeypa
     assert set(store.load())=={123,124}
     now=time.time();monkeypatch.setattr('app.builder_store.time.time',lambda:now+3601)
     assert store.load()=={}
+
+
+def test_legacy_checkpoint_without_quantity_is_valid(tmp_path):
+    store = BuilderStore(tmp_path/'private')
+    saved = builder()
+    saved.price = PreviewLineOverride(line_number=1, price=Decimal(150), currency='AED')
+    store.save(123, saved)
+    path = store.root/'123.json'
+    content = json.loads(path.read_bytes())
+    content['builder'].pop('quantity')
+    path.write_text(json.dumps(content))
+    restored = store.load()[123]
+    assert restored.quantity is None and restored.price == saved.price and restored.selected == 0
+
+
+def test_pending_quantity_without_price_is_rejected_on_restore(tmp_path):
+    store = BuilderStore(tmp_path/'private')
+    store.save(123, builder())
+    path = store.root/'123.json'
+    content = json.loads(path.read_bytes())
+    content['builder']['quantity'] = '2'
+    path.write_text(json.dumps(content))
+    assert store.load() == {}

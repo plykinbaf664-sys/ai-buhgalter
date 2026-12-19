@@ -198,3 +198,98 @@ def test_preview_tax_edit_overrides_global_tax_and_keeps_distinct_rows(tmp_path)
             await provider.aclose()
 
     asyncio.run(scenario())
+
+
+def test_telegram_builder_restart_mixed_tax_native_pdf(tmp_path):
+    import json
+    import httpx
+    from fastapi.testclient import TestClient
+    from app.config import Settings
+    from app.main import create_app
+
+    fixture = TaxFixture()
+    for key, label, flag in [(83, 'Out of Scope', 'OutOfScope'), (84, 'Export (0%)', 'Export')]:
+        profile = copy.deepcopy(fixture.records['Catalog_VATRates'][0])
+        profile.update(Ref_Key=ref(key), Description=label, Rate=0)
+        profile[flag] = True
+        fixture.records['Catalog_VATRates'].append(profile)
+    ui = SyntheticNativeUI(fixture, auto_posted=False)
+    path = tmp_path/'operations.sqlite'
+    messages, documents = [], []
+    provider = backend(fixture, path, ui)
+    settings = Settings(token='123:'+'x'*32, webhook_secret='y'*32, allowed_users=frozenset({123}),
+        mode='firstbit_write', onec_write_enabled=True, operation_db=path,
+        firstbit_write_schema_sha256=provider.schema_sha256)
+
+    def telegram(request):
+        method = request.url.path.rsplit('/', 1)[1]
+        if method in ('answerCallbackQuery', 'editMessageReplyMarkup'):
+            return httpx.Response(200, json={'ok': True, 'result': True})
+        if method == 'sendDocument':
+            documents.append(request.content)
+        else:
+            assert method == 'sendMessage'
+            messages.append(json.loads(request.content))
+        return httpx.Response(200, json={'ok': True, 'result': {
+            'message_id': len(messages), 'chat': {'id': 123, 'type': 'private'}}})
+
+    number = 0
+    def send(client, text=None, data=None):
+        nonlocal number
+        number += 1
+        sender = {'id': 123, 'is_bot': False}
+        message = {'message_id': number, 'chat': {'id': 123, 'type': 'private'}}
+        update = {'update_id': number}
+        if data is None:
+            update['message'] = {**message, 'from': sender, 'text': text}
+        else:
+            update['callback_query'] = {'id': str(number), 'from': sender, 'message': message, 'data': data}
+        assert client.post('/telegram/webhook', json=update,
+            headers={'X-Telegram-Bot-Api-Secret-Token': 'y'*32}).status_code == 200
+
+    app = create_app(settings, backend=provider, telegram_transport=httpx.MockTransport(telegram))
+    with TestClient(app) as client:
+        send(client, 'Сформируй счет для ООО Синтетика за сентябрь 2026 года')
+        send(client, data=messages[-1]['reply_markup']['inline_keyboard'][0][0]['callback_data'])
+        builder = app.state.bot.builders[123]
+        send(client, data=f'build:{builder.token}:item0')
+        send(client, '150')
+        send(client, '2')
+        old_tax_button = f'build:{builder.token}:taxvat'
+        assert not builder.rows and fixture.posts == 0
+    asyncio.run(provider.aclose())
+
+    provider = backend(fixture, path, ui)
+    app = create_app(settings, backend=provider, telegram_transport=httpx.MockTransport(telegram))
+    with TestClient(app) as client:
+        builder = app.state.bot.builders[123]
+        assert builder.quantity == 2 and builder.price.price == 150 and not builder.rows
+        send(client, data=old_tax_button)
+        assert '/retry' in messages[-1]['text']
+        assert not builder.rows
+        send(client, '/retry')
+        button = f'build:{builder.token}:taxvat'
+        send(client, data=button)
+        send(client, data=button)
+        assert len(builder.rows) == 1
+        for tax in ('outside', 'export'):
+            send(client, data=f'build:{builder.token}:item0')
+            send(client, '100')
+            send(client, '1')
+            send(client, data=f'build:{builder.token}:tax{tax}')
+        send(client, data=f'build:{builder.token}:done')
+        prepared = app.state.bot.pending[123].prepared
+        assert prepared.preview.execution_review is not None, prepared.preview.write_blocker
+        assert [line.tax.tax_id for line in prepared.preview.lines] == [ref(6), ref(83), ref(84)]
+        assert prepared.preview.total == 515
+        assert all(call.method == 'GET' for call in fixture.calls)
+        ui.prepared = prepared
+        confirm = messages[-1]['reply_markup']['inline_keyboard'][0][0]['callback_data']
+        send(client, data=confirm)
+        send(client, data=confirm)
+        assert fixture.posts == ui.posts == ui.generates == ui.tax_posts == ui.prints == 1
+        assert fixture.created[0]['Posted'] and fixture.tax[0]['Posted']
+        assert [row['VATRate_Key'] for row in fixture.created[0]['Inventory']] == [ref(6), ref(83), ref(84)]
+        assert [row['VATRate_Key'] for row in fixture.tax[0]['Inventory']] == [ref(6), ref(83), ref(84)]
+        assert len(documents) == 1 and b'%PDF-' in documents[0]
+    asyncio.run(provider.aclose())
