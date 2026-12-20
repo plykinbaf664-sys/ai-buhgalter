@@ -742,7 +742,7 @@ class FirstBitWrite(FirstBit):
             # A wholly OutOfScope draft may be normalized by FirstBit on save.
             if all(line.tax.treatment == 'outside_scope' for line in basis.preview.lines) and not value.TaxInvoiceIsRequired:
                 compared = {key: entry for key, entry in expected.items() if key != 'TaxInvoiceIsRequired'}
-        elif getattr(self,'requires_tax_invoice',False) is True:
+        if getattr(self,'requires_tax_invoice',False) is True:
             # Production create read-back proved 1C changes this lifecycle flag.
             # The full native path always reconciles/creates and validates the
             # linked TaxInvoice itself; this flag is never tax/existence authority.

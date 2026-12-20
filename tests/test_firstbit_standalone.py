@@ -67,7 +67,7 @@ class StandaloneFixture(AdaptiveTaxFixture):
             response = TaxFixture.respond(self, request)
             document = self.created[-1]
             document['PaymentTermsVersion_Key'] = ref(83)
-            if all(row['VATRate_Key'] == ref(56) for row in document['Inventory']):
+            if all(row['VATRate_Key'] in (ref(56), ref(57)) for row in document['Inventory']):
                 document['TaxInvoiceIsRequired'] = False
             self.add_current_rows(document)
             stage = document['PaymentTermsStages'][0]
@@ -117,6 +117,9 @@ def test_current_no_history_allocates_version_and_reconciles(tmp_path, mode, emi
         invoice = await provider.ensure_draft(prepared.basis, prepared.operation_id)
         assert not invoice.posted and fixture.posts == 1
         assert fixture.created[0]['Emirate'] == emirate
+        if mode == 'export':
+            assert provider._frozen_payload(prepared.basis)['TaxInvoiceIsRequired'] is True
+            assert fixture.created[0]['TaxInvoiceIsRequired'] is False
         await provider.aclose()
         provider = current_backend(fixture, path, ui, emirate=emirate)
         assert (await provider.read_operation(prepared.basis, prepared.operation_id)).invoice == invoice
@@ -180,6 +183,46 @@ def test_current_mixed_vat_native_lifecycle(tmp_path):
         assert result.invoice.posted and result.tax_invoice.posted and result.pdf.content.startswith(b'%PDF-')
         assert fixture.posts == ui.generates == 1
         await provider.aclose()
+    asyncio.run(scenario())
+
+
+def test_current_export_resumes_existing_confirmed_draft_and_native_tax_lifecycle(tmp_path):
+    fixture = StandaloneFixture()
+    ui = SyntheticNativeUI(fixture, auto_posted=False)
+    path = tmp_path/'private/operations.sqlite'
+
+    async def scenario():
+        provider = current_backend(fixture, path, ui)
+        cmd = command().model_copy(update={'initial_overrides': (PreviewLineOverride(line_number=1,
+            price=Decimal(1700), currency='AED', tax=PreviewTaxRequest(mode='export')),)})
+        prepared = await service(provider).prepare(cmd, 'prepare', 123)
+        ui.prepared = prepared
+        provider.journal.reserve(prepared, 123)
+        provider.journal.claim_mutation(prepared.operation_id, 'create')
+        invoice = await provider.ensure_draft(prepared.basis, prepared.operation_id)
+        assert provider.journal.get(prepared.operation_id).phase == 'create_started'
+        assert fixture.created[0]['TaxInvoiceIsRequired'] is False
+        assert not invoice.posted
+        await provider.aclose()
+
+        provider = current_backend(fixture, path, ui)
+        try:
+            document = fixture.created[0]
+            amount = document['DocumentAmount']
+            document['DocumentAmount'] = amount + 1
+            with pytest.raises(InvoiceConflict):
+                await provider.read_operation(prepared.basis, prepared.operation_id)
+            document['DocumentAmount'] = amount
+            assert fixture.posts == 1 and ui.posts == ui.generates == 0
+            result = await service(provider).execute(prepared, 'resume', 123, resume_confirmed=True)
+            assert result.invoice.document_id == invoice.document_id
+            assert result.invoice.posted and result.tax_invoice.posted
+            assert result.pdf.content.startswith(b'%PDF-')
+            assert await service(provider).execute(prepared, 'repeat', 123, resume_confirmed=True) == result
+            assert fixture.posts == ui.posts == ui.generates == ui.tax_posts == ui.prints == 1
+        finally:
+            await provider.aclose()
+
     asyncio.run(scenario())
 
 
