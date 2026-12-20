@@ -425,10 +425,18 @@ class FirstBitWrite(FirstBit):
         history = preview.historical_proposal
         if history is None:
             raise UserProblem('Запись заблокирована: поставщик договора и образца должен совпадать.')
-        source_ids = tuple(dict.fromkeys(line.source_id or history.source_id for line in preview.lines))
-        sources = {key: await self._source(key, schema) for key in source_ids}
-        primary = sources[source_ids[0]]
+        current = history.policy == 'current_catalog_accounting'
         references, evidence, cache = [], [], {}
+        if current:
+            if not catalog or schema.vat_price_field != CURRENT_VAT_PRICE_FIELD or not schema.prepayment_declared:
+                raise InvoiceConflict()
+            from app.firstbit_standalone import current_header
+            primary, evidence = await current_header(self, preview, client_id)
+            sources = {}
+        else:
+            source_ids = tuple(dict.fromkeys(line.source_id or history.source_id for line in preview.lines))
+            sources = {key: await self._source(key, schema) for key in source_ids}
+            primary = sources[source_ids[0]]
         if history.contract_entity_id is not None:
             references.extend((AccountingReference(role='issuer:source',reference_id=history.entity_id,label=preview.issuer.name),
                 AccountingReference(role='issuer:contract',reference_id=history.contract_entity_id,label=history.contract_entity_name or 'Contract entity')))
@@ -442,7 +450,8 @@ class FirstBitWrite(FirstBit):
             if identity not in cache:
                 value = await self._selected(entity, REFERENCE_MODELS[entity], f"Ref_Key eq guid'{key}'")
                 if value is None or value.DeletionMark or value.Ref_Key != key or getattr(value, 'IsFolder', False):
-                    raise UserProblem('Учётная ссылка образца удалена или недоступна. Запись заблокирована.')
+                    status = 'помечена на удаление' if value is not None and value.DeletionMark else 'недоступна'
+                    raise UserProblem(f'Учётная ссылка образца {role} ({entity}) {status}. Запись заблокирована.')
                 cache[identity] = value
                 evidence.append(value.model_dump_json())
             value = cache[identity]
@@ -486,6 +495,8 @@ class FirstBitWrite(FirstBit):
             references.append(AccountingReference(role='source:'+field,
                 reference_id='not-transferred', label='Новый самостоятельный Invoice без связи из образца'))
         for key, entity in {**HEADER_REFS, **OPTIONAL_HEADER_REFS}.items():
+            if current and key == 'PaymentTermsVersion_Key':
+                continue
             value = await reference(key, entity, getattr(primary, key))
             if value is None and key in HEADER_REFS:
                 raise UserProblem('В образце отсутствует обязательный учётный реквизит для записи.')
@@ -508,7 +519,7 @@ class FirstBitWrite(FirstBit):
             mapped_accounting = dict(zip(explicit_tax_lines, mapped_rows))
             evidence.extend(mapped_evidence)
         for index, line in enumerate(preview.lines, 1):
-            source = sources[line.source_id or history.source_id]
+            source = None if current else sources[line.source_id or history.source_id]
             matches = [row for row in source.Inventory if row.LineNumber == line.source_line_number] if not catalog else []
             if not catalog and (len(matches) != 1 or str(matches[0].Item_Key) != line.service_id):
                 raise UserProblem('Источник строки изменён. Запись заблокирована.')
@@ -542,7 +553,7 @@ class FirstBitWrite(FirstBit):
             references.append(AccountingReference(role='header:ExplicitVATLines', reference_id=json.dumps(explicit_tax_lines),
                 label='Explicit reviewed VAT profiles'))
         try:
-            review = ExecutionReview(policy=('catalog_services_v1' if catalog else 'standalone_invoice_from_historical_v2' if source_links
+            review = ExecutionReview(policy=('current_catalog_services_v2' if current else 'catalog_services_v1' if catalog else 'standalone_invoice_from_historical_v2' if source_links
                 else 'confirmed_historical_carryover_v1'), schema_sha256=self.schema_sha256,
                 payload_sha256='0' * 64, evidence_sha256=hashlib.sha256(''.join(evidence).encode()).hexdigest(),
                 references=tuple(references), payment_date=preview.invoice_date,
@@ -563,7 +574,12 @@ class FirstBitWrite(FirstBit):
         history = preview.historical_proposal
         if history is None:
             raise InvoiceConflict()
-        result = {key: refs[key] for key in (*HEADER_REFS, *OPTIONAL_HEADER_REFS, 'DocumentCurrency_Key', 'AccountingCurrency_Key', 'NationalCurrency_Key')}
+        current = review.policy == 'current_catalog_services_v2'
+        if current != (history.policy == 'current_catalog_accounting'):
+            raise InvoiceConflict()
+        result = {key: refs[key] for key in (*HEADER_REFS, *OPTIONAL_HEADER_REFS,
+                  'DocumentCurrency_Key', 'AccountingCurrency_Key', 'NationalCurrency_Key')
+                  if not current or key != 'PaymentTermsVersion_Key'}
         result.update(Company_Key=UUID(client_id), Contract_Key=UUID(history.contract_id), Entity_Key=UUID(history.entity_id),
                       Date=datetime.combine(preview.invoice_date, time()), PriceDate=review.price_date,
                       TransactionType='SaleToCustomer', TaxationVAT='TaxableByVAT', AmountVATIn=preview.price_includes_tax,
@@ -592,6 +608,10 @@ class FirstBitWrite(FirstBit):
             'Days': '0', 'PayDate': datetime.combine(review.payment_date, time()), 'StageType': 'PaymentOnDelivery',
             'BlockShipping': False, 'BlockSupplying': False}]
         result['InventorySets'], result['DiscountsMarkupsInventory'] = [], []
+        if current:
+            result.update({key: False for key in PREPAYMENT_FLAGS})
+            result['Prepayment'] = []
+            result['PaymentTermsStagesChanged'] = False
         return result
 
     async def _prepare_preview(self,preview):
@@ -657,16 +677,19 @@ class FirstBitWrite(FirstBit):
     async def _remote(self, basis, operation_id, *, schema: WriteSchema | None = None):
         schema = schema if schema is not None else await self._schema()
         marker = self._marker(basis, operation_id)
-        # Scope by typed identities/date, page minimal headers, match marker locally.
+        # Scope by company/day, page minimal headers, match markers locally.
         # No string-search syntax or arbitrary query is needed for reconciliation.
         history = basis.preview.historical_proposal
         company, contract, entity = UUID(basis.client_id), UUID(history.contract_id), UUID(history.entity_id)
         start = datetime.combine(basis.preview.invoice_date, time())
         end = start + timedelta(days=1)
-        predicate = (f"Company_Key eq guid'{company}' and Contract_Key eq guid'{contract}' "
-            f"and Entity_Key eq guid'{entity}' and Date ge datetime'{start.isoformat()}' "
+        predicate = (f"Company_Key eq guid'{company}' and Date ge datetime'{start.isoformat()}' "
             f"and Date lt datetime'{end.isoformat()}'")
         matches, seen = [], set()
+        current = basis.preview.execution_review.policy == 'current_catalog_services_v2'
+        probe_marker = 'standalone-probe:' + hashlib.sha256(json.dumps({'company': str(company),
+            'date': str(basis.preview.invoice_date)}, sort_keys=True).encode()).hexdigest()
+        probe_exists = False
         for skip in range(0, 1000, 200):
             params = {'$format': 'json', '$filter': predicate, '$select': ','.join(LookupDocument.model_fields),
                       '$orderby': 'Ref_Key asc', '$top': '200', '$skip': str(skip)}
@@ -677,12 +700,15 @@ class FirstBitWrite(FirstBit):
             except ExternalFailure:
                 raise BackendFailure('firstbit_get_failed') from None
             for row in page.value:
-                if (row.Ref_Key in seen or row.Company_Key != company or row.Contract_Key != contract
-                        or row.Entity_Key != entity or not start <= row.Date < end):
+                if row.Ref_Key in seen or row.Company_Key != company or not start <= row.Date < end:
                     raise InvoiceConflict()
                 seen.add(row.Ref_Key)
                 if row.Comment == marker:
+                    if row.Contract_Key != contract or row.Entity_Key != entity:
+                        raise InvoiceConflict()
                     matches.append(row.Ref_Key)
+                if row.Comment == probe_marker:
+                    probe_exists = True
             if len(page.value) < 200:
                 if page.next_link:
                     raise InvoiceConflict()
@@ -692,6 +718,8 @@ class FirstBitWrite(FirstBit):
         if len(matches) > 1:
             raise InvoiceConflict()
         if not matches:
+            if probe_exists:
+                raise InvoiceConflict('Existing standalone probe invoice for this company and date requires reconciliation.')
             return None
         value = await self._selected('Document_InventoryExpense', WriteDocument,
                                      f"Ref_Key eq guid'{matches[0]}'", schema=schema)
@@ -705,7 +733,16 @@ class FirstBitWrite(FirstBit):
         actual['PaymentTermsStages'] = [{**row.model_dump(), 'LineNumber': str(row.LineNumber), 'Days': str(row.Days)} for row in value.PaymentTermsStages]
         actual['Posted'] = False  # independently checked below; never set via payload for posting
         compared=expected
-        if getattr(self,'requires_tax_invoice',False) is True:
+        if current:
+            from app.firstbit_standalone import verify_version
+            await verify_version(self, value, expected)
+            # The selected readback checks the neutral prepayment section and verify_version checks the schedule flag.
+            actual.update({key: False for key in PREPAYMENT_FLAGS})
+            actual.update(Prepayment=[], PaymentTermsStagesChanged=False)
+            # A wholly OutOfScope draft may be normalized by FirstBit on save.
+            if all(line.tax.treatment == 'outside_scope' for line in basis.preview.lines) and not value.TaxInvoiceIsRequired:
+                compared = {key: entry for key, entry in expected.items() if key != 'TaxInvoiceIsRequired'}
+        elif getattr(self,'requires_tax_invoice',False) is True:
             # Production create read-back proved 1C changes this lifecycle flag.
             # The full native path always reconciles/creates and validates the
             # linked TaxInvoice itself; this flag is never tax/existence authority.

@@ -20,6 +20,7 @@ Native production extends this same provider through app/firstbit_production.py.
 | Language | `app/ai.py`, `app/language.py`, `app/intent.py`, `app/numbers.py`, `app/parser.py`: schema-constrained parsing, source spans, deterministic numbers/dates and draft merge |
 | Voice/model choice | `app/voice.py`, `app/model_selection.py`: bounded transcription, confidence classification, supported model selection cached per process |
 | Real provider | `app/firstbit.py`: typed settings, fixed GET transport, fresh consumed-schema checks, identities/contracts/services/history/tax/currency/UOM and historical proposal |
+| Standalone catalogue accounting | `app/firstbit_catalog.py`: explicit service prices and current item GL accounts; `app/firstbit_standalone.py`: issuer-scoped integration defaults, live contract/company GL/bank/terms and allocated version verification; `app/firstbit_write.py`: frozen policy/payload and reconciliation |
 | Name matching | `app/company_names.py`: local canonical keys and approximate ranking; similarity is a suggestion, not identity authority |
 | Fake provider | `app/fake_onec.py`, `app/fake_data.py`: synthetic catalog, in-memory operations/faults; `app/mock_pdf.py` renders TEST/MOCK PDF |
 | Presentation/transport | `app/presentation.py`, `app/telegram.py`, `app/telegram_models.py`: preview text, validated Telegram delivery/file download; `app/http.py`, `app/validation.py`: bounded HTTP/JSON boundaries |
@@ -39,7 +40,9 @@ Telegram webhook -> Bot -> parser/interpreter + local draft
 
 The LLM cannot invoke provider methods. Real AI receives only original user input, empty provider-derived draft and boolean field availability; provider resolution and number/source binding are local. Monetary initial requests use `InitialInvoiceRequest`, other natural requests/edits `LanguageIntent`, narrow legacy period extraction `Extraction`; strict `parse_command` remains available without AI. Model output is grounded before it becomes `InvoiceCommand`. Mechanisms and transitions: [SYSTEM_MAP](SYSTEM_MAP.md).
 
-Initial money requires a validated baseline, then locally bound source/LineNumber overrides and a second basis read. Multi-service history uses per-line provenance rather than a new engine or a larger BillingBasis schema. Preview changes are part of digest/revision. Exact financial behavior is owned by the two feature guides, not this architecture summary.
+Explicit catalogue pricing uses current accounting for issuers with verified entries in FIRSTBIT_STANDALONE_DEFAULTS, without a posted source Invoice. Other issuers retain the historical catalogue policy. The current policy is independently versioned and preserves existing confirmed snapshots. Details in [PRODUCTION_OPERATION](firstbit/PRODUCTION_OPERATION.md).
+
+Historical initial money requires a validated baseline, then locally bound source/LineNumber overrides and a second basis read. Multi-service history uses per-line provenance rather than a new engine or a larger BillingBasis schema. Preview changes are part of digest/revision. Exact financial behavior is owned by the two feature guides, not this architecture summary.
 
 ## State and identity
 

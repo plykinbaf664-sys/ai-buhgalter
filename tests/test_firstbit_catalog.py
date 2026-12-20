@@ -126,6 +126,33 @@ def test_catalog_configuration_change_revokes_create(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('deleted', [True, False])
+def test_catalog_blocker_identifies_invalid_payment_terms_version(tmp_path, deleted):
+    fixture = fixture_without_history()
+    entity = 'Catalog_SalesPaymentTermsVersions'
+    if deleted:
+        fixture.records[entity][0]['DeletionMark'] = True
+    else:
+        fixture.records[entity] = []
+
+    async def scenario():
+        provider = backend(fixture, tmp_path/'private/operations.sqlite', SyntheticNativeUI(fixture))
+        try:
+            prepared = await service(provider).prepare(command(), 'blocked', 123)
+            assert prepared.preview.execution_review is None
+            blocker = prepared.preview.write_blocker
+            assert 'PaymentTermsVersion_Key' in blocker and entity in blocker
+            assert ('помечена на удаление' if deleted else 'недоступна') in blocker
+            assert ref(23) not in blocker
+            with pytest.raises(WorkflowFailure):
+                await service(provider).execute(prepared, 'confirm', 123)
+            assert fixture.posts == 0
+        finally:
+            await provider.aclose()
+
+    asyncio.run(scenario())
+
+
 def test_accounts_specificity_does_not_guess_between_incomparable_scopes():
     raw = fixture_without_history().records['InformationRegister_ItemsGLAccounts'][0]
     parse = lambda r: ItemAccounts.model_validate_json(__import__('json').dumps(r))

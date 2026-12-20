@@ -153,6 +153,8 @@ async def resolve_catalog_basis(adapter, command, company, contract, vat_field):
             quantity=selection.quantity, uom=uom.Description, price=Decimal(0), tax=tax,
             subtotal=Decimal(0), tax_amount=Decimal(0), total=Decimal(0))
         lines.append(line.overridden(edit.user_edit(), tax))
+    if any(entry.entity_id == contract.Entity_Key for entry in adapter.settings.standalone_defaults):
+        return await adapter._compose_basis(command, company, contract, None, tuple(lines))
     # Only the validated header/accounting context comes from a prior document.
     # No item lookup, source-line identity, price, quantity or tax comes from it.
     history = await adapter._history_rows(company, contract, command, vat_field)

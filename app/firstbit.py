@@ -40,6 +40,23 @@ def normalized(value: str) -> str:
     return " ".join(value.split()).casefold()
 
 
+class StandaloneDefaults(StrictModel):
+    """Integration-pinned native Fill defaults, scoped to one issuer."""
+    entity_id: UUID
+    payment_terms_id: UUID
+    base_unit_id: UUID
+    department_id: UUID
+    price_kind_id: UUID
+    emirate: Label
+    offset_prepayments: Literal['Yes', 'No']
+
+    @model_validator(mode="after")
+    def nonempty(self):
+        if any(getattr(self, key) == ZERO for key in type(self).model_fields if key.endswith('_id')):
+            raise ValueError("Standalone defaults require explicit references")
+        return self
+
+
 class FirstBitSettings(StrictModel):
     base_url: str = Field(repr=False)
     username: SecretStr
@@ -48,6 +65,7 @@ class FirstBitSettings(StrictModel):
     write_account: bool = False
     bookkeeping_item_id: UUID
     client_aliases: dict[str, UUID] = Field(default_factory=dict, repr=False)
+    standalone_defaults: tuple[StandaloneDefaults, ...] = Field(default=(), repr=False)
     service_aliases: tuple[Label, ...] = ("Accounting and bookkeeping services",
         "бухгалтерское обслуживание", "бухгалтерское обслуживание с ндс",
         "бухгалтерские услуги", "ведение бухгалтерии", "бухучёт", "бухучет",
@@ -73,6 +91,8 @@ class FirstBitSettings(StrictModel):
                 or not self.password.get_secret_value().strip() or self.bookkeeping_item_id == ZERO
                 or any(ref == ZERO for ref in self.client_aliases.values())):
             raise ValueError("A dedicated read-only account and non-empty references are required")
+        if len({entry.entity_id for entry in self.standalone_defaults}) != len(self.standalone_defaults):
+            raise ValueError("Duplicate standalone issuer defaults")
         if len({normalized(k) for k in self.client_aliases}) != len(self.client_aliases):
             raise ValueError("Duplicate normalized aliases")
         return self
@@ -91,6 +111,7 @@ class FirstBitSettings(StrictModel):
                 "write_account": writable and os.environ.get("FIRSTBIT_INTEGRATION_ACCOUNT") == "true",
                 "bookkeeping_item_id": os.environ.get("FIRSTBIT_BOOKKEEPING_ITEM_ID", ""),
                 "client_aliases": json.loads(os.environ.get("FIRSTBIT_CLIENT_ALIASES", "{}")),
+                "standalone_defaults": json.loads(os.environ.get("FIRSTBIT_STANDALONE_DEFAULTS", "[]")),
             }))
         except (ValueError, TypeError):
             raise ValueError("Invalid FirstBit ENV configuration; see docs/firstbit/READONLY_PIPELINE.md") from None
@@ -931,9 +952,9 @@ class FirstBit:
     async def _compose_basis(self, command, company, contract, source, lines, *, sources=()):
         # Show only proven historical facts. A different current contract issuer
         # requires explicit UI review; it is never silently used as a new default.
-        entity = await self._record("Catalog_Entities", source.Entity_Key)
+        entity = await self._record("Catalog_Entities", source.Entity_Key if source else contract.Entity_Key)
         contract_entity = (await self._record("Catalog_Entities", contract.Entity_Key)
-                           if source.Entity_Key != contract.Entity_Key else None)
+                           if source is not None and source.Entity_Key != contract.Entity_Key else None)
         currency = await self._record("Catalog_Currencies", contract.AccountsCurrency_Key)
         codes = {"AED": "784", "USD": "840", "EUR": "978", "GBP": "826", "RUB": "643"}
         currency_code = next((code for code, numeric in codes.items() if numeric == currency.Code), None)
@@ -950,9 +971,10 @@ class FirstBit:
             user_overrides=tuple(e.user_edit() for e in command.preview_overrides),
             subtotal=sum((r.subtotal for r in lines), Decimal(0)),
             tax_amount=sum((r.tax_amount for r in lines), Decimal(0)), total=sum((r.total for r in lines), Decimal(0)),
-            reference="CATALOG user prices" if command.catalog_pricing else "READONLY historical proposal", previous_reference=source.Number,
-            historical_proposal=HistoricalProposal(source_id=str(source.Ref_Key), source_number=source.Number,
-                source_date=source.Date.date(), contract_id=str(contract.Ref_Key), contract_name=contract.Description,
+            reference="CATALOG user prices" if command.catalog_pricing else "READONLY historical proposal", previous_reference=source.Number if source else None,
+            historical_proposal=HistoricalProposal(source_id=str(source.Ref_Key) if source else None, source_number=source.Number if source else None,
+                source_date=source.Date.date() if source else None,
+                policy="historical_proposal_readonly" if source else "current_catalog_accounting", contract_id=str(contract.Ref_Key), contract_name=contract.Description,
                 entity_id=str(entity.Ref_Key),
                 sources=tuple(HistoricalSource(source_id=str(s.Ref_Key), source_number=s.Number,
                     source_date=s.Date.date()) for s in sources),
@@ -961,7 +983,7 @@ class FirstBit:
         identity = f"{self.settings.base_url}|{entity.Ref_Key}|{company.Ref_Key}|{contract.Ref_Key}|"
         identity += (f"{command.service_period.year}-{command.service_period.month:02d}"
                      if command.service_period else str(command.invoice_date))
-        revision = hashlib.sha256(b"".join(s.model_dump_json().encode() for s in (sources or (source,))) + contract.model_dump_json().encode()
+        revision = hashlib.sha256(b"".join(s.model_dump_json().encode() for s in (sources or ((source,) if source else ()))) + contract.model_dump_json().encode()
                                   + preview.model_dump_json().encode()).hexdigest()
         return BillingBasis(key="firstbit:" + hashlib.sha256(identity.encode()).hexdigest(),
                             client_id=str(company.Ref_Key), revision=revision, preview=preview)

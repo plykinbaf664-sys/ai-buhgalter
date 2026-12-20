@@ -186,9 +186,9 @@ class HistoricalSource(StrictModel):
 
 
 class HistoricalProposal(StrictModel):
-    source_id: Label
-    source_number: Label
-    source_date: InvoiceDate
+    source_id: Label | None
+    source_number: Label | None
+    source_date: InvoiceDate | None
     contract_id: Label
     contract_name: Label
     entity_id: Label
@@ -196,10 +196,16 @@ class HistoricalProposal(StrictModel):
     contract_entity_name: Label | None = None
     sources: tuple[HistoricalSource, ...] = Field(default=(), max_length=20)
     # This provenance is preview-only; it is never a create payload/default policy.
-    policy: Literal["historical_proposal_readonly"] = "historical_proposal_readonly"
+    policy: Literal["historical_proposal_readonly", "current_catalog_accounting"] = "historical_proposal_readonly"
 
     @model_validator(mode="after")
     def paired_entity_review(self):
+        provenance = (self.source_id, self.source_number, self.source_date)
+        if self.policy == "current_catalog_accounting":
+            if any(value is not None for value in provenance) or self.sources or self.contract_entity_id is not None:
+                raise ValueError("Current accounting has no historical source")
+        elif any(value is None for value in provenance):
+            raise ValueError("Historical source is required")
         if self.sources and (len({s.source_id for s in self.sources}) != len(self.sources)
                 or self.sources[0].source_id != self.source_id
                 or self.sources[0].source_number != self.source_number or self.sources[0].source_date != self.source_date):
@@ -291,7 +297,7 @@ class AccountingReference(StrictModel):
 
 class ExecutionReview(StrictModel):
     # Adapter-produced proposal; never accepted from language/intent models.
-    policy: Literal["confirmed_historical_carryover_v1", "standalone_invoice_from_historical_v2", "catalog_services_v1"]
+    policy: Literal["confirmed_historical_carryover_v1", "standalone_invoice_from_historical_v2", "catalog_services_v1", "current_catalog_services_v2"]
     schema_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     payload_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
