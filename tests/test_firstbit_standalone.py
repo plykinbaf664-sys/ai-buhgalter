@@ -84,21 +84,23 @@ class StandaloneFixture(AdaptiveTaxFixture):
         return super().respond(request)
 
 
-def current_backend(fixture, path, ui):
+def current_backend(fixture, path, ui, *, emirate='Dubai'):
     provider = backend(fixture, path, ui)
     provider.settings = provider.settings.model_copy(update={'standalone_defaults': (StandaloneDefaults(
         entity_id=UUID(ref(3)), payment_terms_id=UUID(ref(22)), base_unit_id=UUID(ref(81)),
-        department_id=UUID(ref(81)), price_kind_id=UUID(ref(82)), emirate='Dubai', offset_prepayments='Yes'),)})
+        department_id=UUID(ref(81)), price_kind_id=UUID(ref(82)), emirate=emirate, offset_prepayments='Yes'),)})
     return provider
 
 
-@pytest.mark.parametrize('mode', ['rate', 'outside_scope', 'export'])
-def test_current_no_history_allocates_version_and_reconciles(tmp_path, mode):
+@pytest.mark.parametrize(('mode', 'emirate'), [
+    ('rate', 'Dubai'), ('outside_scope', 'Dubai'), ('export', 'Dubai'), ('rate', '')
+])
+def test_current_no_history_allocates_version_and_reconciles(tmp_path, mode, emirate):
     fixture = StandaloneFixture()
     path = tmp_path/'private/operations.sqlite'
     ui = SyntheticNativeUI(fixture)
     async def scenario():
-        provider = current_backend(fixture, path, ui)
+        provider = current_backend(fixture, path, ui, emirate=emirate)
         tax = PreviewTaxRequest(mode=mode, rate=Decimal(5) if mode == 'rate' else None)
         cmd = command().model_copy(update={'initial_overrides': (PreviewLineOverride(line_number=1,
             price=Decimal(100), currency='AED', tax=tax),)})
@@ -106,13 +108,17 @@ def test_current_no_history_allocates_version_and_reconciles(tmp_path, mode):
         assert prepared.preview.execution_review is not None, prepared.preview.write_blocker
         assert prepared.preview.execution_review.policy == 'current_catalog_services_v2'
         assert prepared.preview.historical_proposal.source_id is None
+        assert next(ref.reference_id for ref in prepared.preview.execution_review.references
+                    if ref.role == 'header:Emirate') == json.dumps(emirate)
+        assert provider._frozen_payload(prepared.basis)['Emirate'] == emirate
         assert (await service(provider).refresh(prepared, 'refresh', 123)).preview == prepared.preview
         provider.journal.reserve(prepared, 123)
         provider.journal.claim_mutation(prepared.operation_id, 'create')
         invoice = await provider.ensure_draft(prepared.basis, prepared.operation_id)
         assert not invoice.posted and fixture.posts == 1
+        assert fixture.created[0]['Emirate'] == emirate
         await provider.aclose()
-        provider = current_backend(fixture, path, ui)
+        provider = current_backend(fixture, path, ui, emirate=emirate)
         assert (await provider.read_operation(prepared.basis, prepared.operation_id)).invoice == invoice
         assert await provider.ensure_draft(prepared.basis, prepared.operation_id) == invoice
         version = fixture.records['Catalog_SalesPaymentTermsVersions'][-1]

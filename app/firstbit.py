@@ -47,7 +47,7 @@ class StandaloneDefaults(StrictModel):
     base_unit_id: UUID
     department_id: UUID
     price_kind_id: UUID
-    emirate: Label
+    emirate: str = Field(max_length=100)
     offset_prepayments: Literal['Yes', 'No']
 
     @model_validator(mode="after")
