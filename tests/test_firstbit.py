@@ -234,7 +234,7 @@ def test_schema_mismatch_prevents_business_reads(fixture):
     assert len(fixture.calls) == 1
 
 
-@pytest.mark.parametrize("status", [301, 401, 403, 500])
+@pytest.mark.parametrize("status", [301, 401, 403, 429, 500, 503])
 def test_http_errors_redacted_and_not_retried(fixture, status, caplog):
     fixture.status = status
     with pytest.raises(BackendFailure) as exc:
@@ -252,7 +252,7 @@ def test_transport_timeout_safe(fixture):
         run(fixture, lambda b: b.resolve_client("ООО Синтетика"))
 
 
-@pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ReadTimeout])
+@pytest.mark.parametrize("failure", [httpx.ConnectError, httpx.ReadTimeout, 408])
 def test_transient_get_read_is_retried_once_without_changing_query(fixture, failure, caplog):
     original = fixture.respond
     failed = []
@@ -260,6 +260,8 @@ def test_transient_get_read_is_retried_once_without_changing_query(fixture, fail
         if request.url.path.endswith("Catalog_Companies") and not failed:
             failed.append(request)
             fixture.calls.append(request)
+            if failure == 408:
+                return httpx.Response(408, text="PRIVATE_NETWORK_ERROR_DO_NOT_LOG")
             raise failure("PRIVATE_NETWORK_ERROR_DO_NOT_LOG")
         return original(request)
     fixture.respond = transient
@@ -268,6 +270,16 @@ def test_transient_get_read_is_retried_once_without_changing_query(fixture, fail
     assert len(pages) == 2 and pages[0].url == pages[1].url
     assert {r.method for r in fixture.calls} == {"GET"}
     assert "PRIVATE_NETWORK_ERROR" not in caplog.text
+
+
+def test_persistent_http_408_stops_after_two_identical_gets(fixture, caplog):
+    fixture.status = 408
+    with pytest.raises(BackendFailure, match="^firstbit_get_failed_http_408$"):
+        run(fixture, lambda b: b.resolve_client("Synthetic Company"))
+    assert len(fixture.calls) == 2
+    assert fixture.calls[0].url == fixture.calls[1].url
+    assert {request.method for request in fixture.calls} == {"GET"}
+    assert "PRIVATE_ERROR" not in caplog.text
 
 
 def test_literal_injection_is_data(fixture):

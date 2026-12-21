@@ -1,5 +1,17 @@
 # Verification guide
 
+## 2026-12-21 FirstBit HTTP 408 recovery
+
+Company resolution failed with `firstbit_get_failed_http_408`. A subsequent
+GET-only resolution succeeded with six HTTP 200 responses. FirstBit now uses
+its existing one-extra-attempt, identical bounded GET recovery for HTTP 408
+as well as transport failures. Other HTTP statuses retain immediate failure.
+
+Offline verification: `python -m pytest -q tests/test_firstbit.py tests/test_company_search.py`
+passed 178 tests, including recovery after one 408, two-attempt exhaustion,
+and immediate failure for other HTTP statuses. No production calls, financial
+mutations, or human Telegram replay were performed during implementation.
+
 ## 2026-11-13 lost server-side form object during posting
 
 Latest native posting received the structured platform failure: reason -5,

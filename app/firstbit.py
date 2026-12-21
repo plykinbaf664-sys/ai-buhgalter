@@ -274,8 +274,8 @@ class FirstBit:
                         headers={"Accept": "application/xml" if metadata else "application/json"},
                         limit=8_000_000 if metadata else 1_000_000, deadline=12)
                 except ExternalFailure as exc:
-                    # Re-read only: fixed identical GET, never HTTP status/auth/schema errors.
-                    if attempt or exc.code not in ("timeout", "http_error"):
+                    # Re-read only: fixed identical GET after transport errors or HTTP 408.
+                    if attempt or exc.code not in ("timeout", "http_error", "http_408"):
                         raise
                     await asyncio.sleep(.2)
         except ExternalFailure as exc:
