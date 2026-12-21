@@ -34,7 +34,7 @@ from app.builder_store import BuilderStore
 from app.domain import PreviewLineOverride
 
 
-_COMPLETION_RETRY_STAGES = frozenset({'post', 'tax_generate', 'tax_post', 'tax_refresh', 'tax_pdf'})
+_COMPLETION_RETRY_STAGES = frozenset({'post', 'tax_generate', 'tax_post', 'tax_refresh', 'tax_pdf', 'pdf'})
 _PREFLIGHT_WAIT_STAGES = frozenset({'editing_lock', 'native_preflight_unavailable'})
 _UNCERTAIN_PDF_DELIVERY = "Доставка PDF могла завершиться; проверьте чат. Автоматически повторять отправку нельзя."
 _SEPARATE_INVOICE = re.compile(r"\b(?:(?:отдельный|другой|ещ[её]\s+один)\s+сч[её]т|"
@@ -281,6 +281,8 @@ class Bot:
                     return
                 if stored.tax is not None and stored.tax.invoice is not None and stored.tax.invoice.posted:
                     message = "Invoice и Tax Invoice проведены. Ожидаю штатный PDF из 1С; пришлю его сюда."
+                elif stored.tax is not None and stored.tax.phase == 'not_required':
+                    message = "Invoice проведён. Ожидаю штатный PDF из 1С."
                 elif stored.invoice is not None and stored.invoice.posted:
                     message = "Invoice проведён. Проверяю связанный Tax Invoice в 1С."
                 else:
@@ -498,6 +500,9 @@ class Bot:
         elif not invoice.posted:
             status = f"По журналу Invoice №{invoice.number or invoice.document_id} создан как черновик."
             action = "Сверить и продолжить"
+        elif stored.tax is not None and stored.tax.phase == 'not_required':
+            status = "Invoice проведён. Для Out of Scope доступен штатный Invoice PDF."
+            action = "Получить PDF"
         elif stored.tax is None:
             status = f"По журналу Invoice №{invoice.number or invoice.document_id} уже проведён. Tax Invoice ещё не подтверждён."
             action = "Создать Tax Invoice"
@@ -1597,7 +1602,7 @@ class Bot:
                             receipt.progress_sent = True
                             try:
                                 await self.telegram.send_text(uid,
-                                    "Подтверждение принято. Проверяю Invoice в 1С и готовлю Tax Invoice PDF. Файл пришлю сюда.")
+                                    "Подтверждение принято. Проверяю Invoice в 1С и готовлю штатный PDF. Файл пришлю сюда.")
                             except DeliveryFailure:
                                 pass  # Progress text never gates accounting or PDF.
                         try:
@@ -1637,7 +1642,11 @@ class Bot:
                         # Telegram has no idempotency key for sendDocument. A lost response
                         # leaves delivery unknown, so a retry must not send another PDF.
                         self.delivery_attempted.add(delivery)
-                        await self.telegram.send_pdf(uid, result.pdf.content, is_mock=self.service.onec.is_fake is True)
+                        if (getattr(self.service.onec, 'requires_tax_invoice', False) is True
+                                and result.tax_invoice is None):
+                            await self.telegram.send_pdf(uid, result.pdf.content, is_mock=False, ordinary_invoice=True)
+                        else:
+                            await self.telegram.send_pdf(uid, result.pdf.content, is_mock=self.service.onec.is_fake is True)
                         if journal is not None:
                             journal.delivered(delivery.operation_id, uid)
                         self.delivered[delivery] = receipt.prepared

@@ -1,0 +1,11 @@
+# Out of Scope native Tax Invoice generation
+
+Goal: deliver the correct native PDF of each confirmed Invoice. The owner approved an ordinary Invoice PDF for fully Out of Scope documents; maintain linked TaxInvoice/PDF for VAT 5%, Export 0% and mixed taxable lines.
+
+Evidence (2026-12-22): the affected operation has a single verified posted source, no linked tax document (391 relation records scanned), generation_started with no generate_tax dispatch claim, and two native generation timeouts. The source's tax profile and amounts match the frozen preview. The exact native form exposes zero dedicated generation controls and one enabled Create based on > Tax Invoice menu entry. Interception before dispatch observed the existing CheckBasisBeforeFilling method. The observed native preflight returned HTTP 200 with a false result and the explicit message that a tax invoice requires at least one row with a VAT rate other than Exempt or Out of Scope. The same message was shown on screen. No financial writes were performed during diagnosis. The existing posted Invoice exposes the standard Invoice (EN) print control with template InvoiceEN.
+
+Scope: use native InvoiceEN PDF for an all-Out of Scope frozen preview after exact source read-back, absence of linked TaxInvoice, and durable admission that excludes an uncertain tax dispatch. Reconcile any existing linked tax document through the established pipeline. Persist the no-tax decision and ordinary PDF safely through restart without changing frozen digest or payload. Preserve session handling, exact references, native TaxInvoice printing and duplicate guards for other profiles.
+
+Verification: targeted synthetic native UI and production lifecycle tests, independent review, app-only atomic production rollout with unchanged frozen operation snapshots and health checks. The user will perform the real financial continuation; no real documents will be created by diagnostic tests or rollout.
+
+Verification result: independent Supervisor PASS after matching the exact native Commercial Invoice title. Focused regression 17 passed, native print/session cleanup 4 passed, direct title reproduction passed. Native InvoiceEN proof used only the already posted source; no financial mutation or delivery was performed. Deployment must leave startup replay disabled for the owner's own continuation.

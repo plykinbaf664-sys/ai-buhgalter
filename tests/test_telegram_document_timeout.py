@@ -27,3 +27,16 @@ def test_document_upload_has_own_budget_and_never_repeats_uncertain_send(lost_re
         assert calls[1].extensions['timeout']['read']==120
         assert calls[1].extensions['timeout']['connect']==10
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('ordinary', [False, True])
+def test_real_native_pdf_filename_matches_document_type(ordinary):
+    def respond(request):
+        name = b'Invoice' if ordinary else b'Tax Invoice'
+        assert b'filename="'+name+b'.pdf"' in request.content
+        assert name+b' '+"\u0438\u0437 1\u0421.".encode() in request.content
+        return httpx.Response(200,json={'ok':True,'result':{'message_id':1,'chat':{'id':123}}})
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            await Telegram('synthetic-token',client).send_pdf(123,b'%PDF-synthetic',is_mock=False,ordinary_invoice=ordinary)
+    asyncio.run(scenario())

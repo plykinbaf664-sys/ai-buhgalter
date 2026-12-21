@@ -1,5 +1,11 @@
 # Verification guide
 
+## 2026-12-22 wholly Out of Scope native PDF
+
+Live diagnostic on an existing posted source established that native `CheckBasisBeforeFilling` rejects TaxInvoice creation when every line is Out of Scope or Exempt. The posted source's standard Print -> Invoice (EN) produced a portrait PDF with the exact Invoice number, exact Commercial Invoice title and Out of Scope text. No accounting write or Telegram delivery occurred during the diagnostic. The implemented exception applies only to wholly Out of Scope confirmed sources. Export and other profiles retain the linked TaxInvoice flow.
+
+Offline focused regressions passed 12 tests, covering fresh and unsent-generation recovery, dispatched-generation blocking, cached PDF after reopening the journal, invalid source PDF provenance and Telegram filenames. The wider six-module suite passed 180 tests, skipped three and failed three existing native-UI tests because Playwright was unavailable in the local Python environment.
+
 ## 2026-12-21 FirstBit HTTP 408 recovery
 
 Company resolution failed with `firstbit_get_failed_http_408`. A subsequent

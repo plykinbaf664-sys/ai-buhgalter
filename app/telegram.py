@@ -71,12 +71,13 @@ class Telegram:
         except DeliveryFailure:
             return False
 
-    async def send_pdf(self, chat_id: int, pdf: bytes, *, is_mock: bool = True) -> None:
+    async def send_pdf(self, chat_id: int, pdf: bytes, *, is_mock: bool = True, ordinary_invoice: bool = False) -> None:
+        document_name = "Invoice" if ordinary_invoice else "Tax Invoice"
         await self._send(
             "sendDocument", chat_id,
             data=DocumentRequest(chat_id=str(chat_id), caption=("TEST / MOCK: тестовый счёт с вымышленными данными. Не для оплаты."
-                if is_mock else "Tax Invoice из 1С.")).model_dump(),
-            files={"document": ("test-invoice.pdf" if is_mock else "Tax Invoice.pdf", pdf, "application/pdf")},
+                if is_mock else f"{document_name} из 1С.")).model_dump(),
+            files={"document": ("test-invoice.pdf" if is_mock else f"{document_name}.pdf", pdf, "application/pdf")},
             timeout=httpx.Timeout(120, connect=10), deadline=150,
         )
 

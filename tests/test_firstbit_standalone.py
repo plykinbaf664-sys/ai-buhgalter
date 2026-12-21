@@ -9,7 +9,8 @@ from xml.etree.ElementTree import fromstring, SubElement, tostring
 import httpx
 import pytest
 
-from app.domain import InvoiceConflict, PreviewLineOverride, PreviewTaxRequest, ServiceSelection
+from app.domain import InvoiceConflict, PreviewLineOverride, PreviewTaxRequest, ServiceSelection, WorkflowFailure, TaxInvoiceReference
+from app.operations import MutationUncertain
 from app.firstbit import StandaloneDefaults
 from scripts.firstbit_fixture import ref
 from test_firstbit_adaptive_schema import AdaptiveTaxFixture
@@ -90,6 +91,67 @@ def current_backend(fixture, path, ui, *, emirate='Dubai'):
         entity_id=UUID(ref(3)), payment_terms_id=UUID(ref(22)), base_unit_id=UUID(ref(81)),
         department_id=UUID(ref(81)), price_kind_id=UUID(ref(82)), emirate=emirate, offset_prepayments='Yes'),)})
     return provider
+
+
+@pytest.mark.parametrize('intent', ['new', 'unsent', 'sent'])
+def test_pure_outside_scope_native_source_pdf_and_restart(tmp_path, intent):
+    class SourceUI(SyntheticNativeUI):
+        async def print_invoice(self, reference, number, before_action):
+            await before_action()
+            self.prints += 1
+            import pymupdf
+            with pymupdf.open() as document:
+                page = document.new_page(width=595, height=842)
+                page.insert_text((30,30), 'Commercial Invoice\n'+number+'\nOut of Scope')
+                return document.tobytes()
+    fixture = StandaloneFixture()
+    path = tmp_path/'private/operations.sqlite'
+    ui = SourceUI(fixture)
+    async def scenario():
+        provider = current_backend(fixture, path, ui)
+        tax = PreviewTaxRequest(mode='outside_scope')
+        cmd = command().model_copy(update={'initial_overrides': (PreviewLineOverride(line_number=1,
+            price=Decimal(100), currency='AED', tax=tax),)})
+        prepared = await service(provider).prepare(cmd, 'prepare', 123)
+        ui.prepared = prepared
+        if intent != 'new':
+            journal = provider.journal
+            journal.reserve(prepared, 123)
+            journal.claim_mutation(prepared.operation_id, 'create')
+            source = await provider.ensure_draft(prepared.basis, prepared.operation_id)
+            journal.observe(prepared.operation_id, source)
+            journal.claim_mutation(prepared.operation_id, 'post')
+            source = await provider.ensure_posted(prepared.basis, source, prepared.operation_id)
+            journal.observe(prepared.operation_id, source)
+            journal.claim_tax_generation(prepared.operation_id)
+            if intent == 'sent':
+                journal.claim_provider_request(prepared.operation_id, 'generate_tax')
+        await provider.aclose()
+        provider = current_backend(fixture, path, ui)
+        if intent == 'sent':
+            with pytest.raises(WorkflowFailure):
+                await service(provider).execute(prepared, 'retry', 123)
+            assert ui.prints == ui.generates == 0
+            assert provider.journal.get(prepared.operation_id).tax.phase == 'generation_started'
+        else:
+            result = await service(provider).execute(prepared, 'retry', 123)
+            assert result.invoice.posted and result.tax_invoice is None and result.pdf is not None
+            stored = provider.journal.get(prepared.operation_id)
+            assert stored.tax.phase == 'not_required' and stored.phase == 'pdf_ready'
+            with pytest.raises(MutationUncertain):
+                provider.journal.claim_tax_generation(prepared.operation_id, allow_unsubmitted=True)
+            with pytest.raises(MutationUncertain):
+                provider.journal.claim_provider_request(prepared.operation_id, 'generate_tax')
+            with pytest.raises(InvoiceConflict):
+                provider.journal.record_tax_reference(prepared.operation_id, TaxInvoiceReference(
+                    document_id=ref(91), source_document_id=result.invoice.document_id))
+            await provider.aclose()
+            provider = current_backend(fixture, path, ui)
+            assert await service(provider).execute(prepared, 'repeat', 123) == result
+            assert ui.prints == 1 and ui.generates == 0
+        assert fixture.posts == ui.posts == 1
+        await provider.aclose()
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(('mode', 'emirate'), [

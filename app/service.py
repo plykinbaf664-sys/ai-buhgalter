@@ -399,6 +399,27 @@ class InvoiceService:
             if tax is not None:
                 self.journal.observe_tax(operation_id, tax)
             if state.status == 'not_started':
+                source_print = getattr(self.onec, 'get_source_invoice_pdf', None)
+                if (callable(source_print) and all(line.tax.treatment == 'outside_scope' for line in prepared.preview.lines)):
+                    stage = 'pdf'
+                    self.journal.record_tax_not_required(operation_id, source)
+                    cached = self.journal.get(operation_id)
+                    pdf = cached.pdf
+                    if pdf is None:
+                        pdf = PdfDocument.model_validate(await asyncio.wait_for(
+                            source_print(prepared.basis, source, operation_id), self.pdf_timeout))
+                        if isinstance(pdf, TaxInvoicePdf):
+                            raise InvoiceConflict()
+                        refreshed = await self._read_state(prepared)
+                        if refreshed.invoice != source or refreshed.status != 'posted':
+                            raise InvoiceConflict()
+                        after_print = await self._read_tax_state(prepared, source)
+                        if after_print.status != 'not_started':
+                            raise InvoiceConflict()
+                        self.journal.cache_pdf(operation_id, source, pdf)
+                    event(request_id=request_id, user_id=user_id, stage=stage, status='success',
+                          operation_id=operation_id, document_id=source.document_id)
+                    return InvoiceResult(invoice=source, pdf=pdf)
                 stage = 'tax_generate'
                 self._write_guard()
                 self.journal.claim_tax_generation(operation_id, allow_unsubmitted=(

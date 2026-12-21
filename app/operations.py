@@ -28,15 +28,17 @@ class MutationUncertain(Exception):
 
 class StoredTaxOperation(StrictModel):
     source_document_id: str
-    phase: Literal['generation_started', 'draft', 'post_started', 'posted']
+    phase: Literal['generation_started', 'not_required', 'draft', 'post_started', 'posted']
     returned_reference: TaxInvoiceReference | None = None
     invoice: TaxInvoice | None = None
     print_provenance: TaxPdfProvenance | None = None
 
     @model_validator(mode='after')
     def consistent_tax_operation(self):
-        if (self.phase == 'generation_started') != (self.invoice is None):
+        if (self.phase in ('generation_started', 'not_required')) != (self.invoice is None):
             raise ValueError('Inconsistent tax generation state')
+        if self.phase == 'not_required' and (self.returned_reference is not None or self.print_provenance is not None):
+            raise ValueError('Unexpected tax evidence')
         for item in (self.returned_reference, self.invoice, self.print_provenance):
             if item is not None and item.source_document_id != self.source_document_id:
                 raise ValueError('Foreign tax source')
@@ -79,6 +81,11 @@ class StoredOperation(StrictModel):
             if tax is not None and (tax.client_id != self.prepared.request.client_id
                     or tax.basis_key != self.prepared.basis.key or tax.preview_digest != self.prepared.preview.digest):
                 raise ValueError('Tax operation snapshot mismatch')
+            if self.tax.phase == 'not_required':
+                if (not all(line.tax.treatment == 'outside_scope' for line in self.prepared.preview.lines)
+                        or isinstance(self.pdf, TaxInvoicePdf)):
+                    raise ValueError('Unexpected source PDF')
+                return self
             if (self.pdf is not None) != (self.tax.print_provenance is not None):
                 raise ValueError('Tax PDF metadata missing')
             if self.pdf is not None and (not isinstance(self.pdf, TaxInvoicePdf)
@@ -386,11 +393,29 @@ class OperationJournal:
             db.execute("INSERT INTO tax_operations VALUES (?,?,'generation_started',NULL,NULL,NULL,NULL)",
                        (operation_id, stored.invoice.document_id))
 
+    def record_tax_not_required(self, operation_id: str, invoice: Invoice) -> None:
+        """Retain the source operation and close only an unsent tax intent."""
+        with self._connection() as db:
+            stored = self._load(db, operation_id)
+            if (stored is None or stored.invoice != invoice or not invoice.posted
+                    or not all(line.tax.treatment == 'outside_scope' for line in stored.prepared.preview.lines)
+                    or db.execute("SELECT 1 FROM provider_requests WHERE operation_id=? AND stage IN ('generate_tax','post_tax')",
+                                  (operation_id,)).fetchone() is not None):
+                raise MutationUncertain()
+            if stored.tax is None and stored.pdf is None:
+                db.execute("INSERT INTO tax_operations VALUES (?,?,'not_required',NULL,NULL,NULL,NULL)",
+                           (operation_id, invoice.document_id))
+            elif self._tax_generation_unsubmitted(db, stored):
+                db.execute("UPDATE tax_operations SET phase='not_required' WHERE operation_id=?", (operation_id,))
+            elif stored.tax is None or stored.tax.phase != 'not_required':
+                raise MutationUncertain()
+
     def record_tax_reference(self, operation_id: str, reference: TaxInvoiceReference) -> None:
         reference = TaxInvoiceReference.model_validate(reference)
         with self._connection() as db:
             stored = self._load(db, operation_id)
-            if stored is None or stored.tax is None or reference.source_document_id != stored.tax.source_document_id:
+            if (stored is None or stored.tax is None or stored.tax.phase == 'not_required'
+                    or reference.source_document_id != stored.tax.source_document_id):
                 raise InvoiceConflict()
             old = stored.tax.returned_reference
             if (old is not None and old != reference
@@ -411,6 +436,8 @@ class OperationJournal:
                 raise InvoiceConflict()
             old = stored.tax
             if old is not None:
+                if old.phase == 'not_required':
+                    raise InvoiceConflict()
                 if (old.returned_reference is not None and old.returned_reference.document_id != invoice.document_id
                         or old.invoice is not None and old.invoice.document_id != invoice.document_id
                         or old.print_provenance is not None and old.invoice != invoice):
@@ -469,7 +496,8 @@ class OperationJournal:
         pdf = PdfDocument.model_validate(pdf)
         with self._connection() as db:
             stored = self._load(db, operation_id)
-            if stored is None or stored.invoice != invoice or not invoice.posted or stored.tax is not None:
+            if (stored is None or stored.invoice != invoice or not invoice.posted or isinstance(pdf, TaxInvoicePdf)
+                    or (stored.tax is not None and stored.tax.phase != 'not_required')):
                 raise InvoiceConflict()
             if stored.pdf is not None and stored.pdf != pdf:
                 raise InvoiceConflict()

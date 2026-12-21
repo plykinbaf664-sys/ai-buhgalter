@@ -339,7 +339,7 @@ async def read_tax_operation(adapter, basis, source, operation_id, *, vat_field:
     record=await find_tax_record(adapter,basis,source,vat_field)
     if record is None:
         stored=adapter.journal.get(operation_id)
-        pending = stored is not None and stored.tax is not None
+        pending = stored is not None and stored.tax is not None and stored.tax.phase != 'not_required'
         unsent = (getattr(adapter, 'generation_send_claimed_at_dispatch', False) is True
                   and adapter.journal.tax_generation_unsubmitted(operation_id))
         status='unknown' if pending and not unsent else 'not_started'

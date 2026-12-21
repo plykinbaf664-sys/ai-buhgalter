@@ -68,6 +68,25 @@ def backend(fixture,path,ui):
         schema_sha256=full_execution_schema(fixture.metadata).sha256,ui=ui,transport=httpx.MockTransport(fixture.respond))
 
 
+@pytest.mark.parametrize('title,number,treatment,landscape', [
+    ('Tax Invoice','SYN-001','Out of Scope',False),
+    ('Invoice','SYN-001','Out of Scope',False),
+    ('Commercial Invoice','SYN-002','Out of Scope',False),
+    ('Commercial Invoice','SYN-001','Export',False),
+    ('Commercial Invoice','SYN-001','Out of Scope',True),
+])
+def test_ordinary_invoice_pdf_verification_rejects_wrong_provenance(title,number,treatment,landscape):
+    from app.domain import PdfDocument
+    from types import SimpleNamespace
+    import pymupdf
+    with pymupdf.open() as document:
+        page=document.new_page(width=842 if landscape else 595,height=595 if landscape else 842)
+        page.insert_text((30,30),title+'\n'+number+'\n'+treatment)
+        pdf=PdfDocument(content=document.tobytes())
+    with pytest.raises(BackendFailure,match='firstbit_native_pdf_provenance_mismatch'):
+        FirstBitProduction._verify_source_pdf(pdf,SimpleNamespace(number='SYN-001'))
+
+
 @pytest.mark.parametrize('stage', ['InventoryExpense', 'generate', 'TaxInvoice', 'print'])
 def test_native_window_blocks_independent_odata_until_cleanup(tmp_path, stage):
     async def scenario():

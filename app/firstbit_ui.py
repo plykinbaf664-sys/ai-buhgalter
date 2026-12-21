@@ -694,11 +694,17 @@ class FirstBitUI:
                     await self.aclose()
 
     async def print_tax_invoice(self,reference,number,before_action):
+        return await self._print_with_retry(reference,number,before_action)
+
+    async def print_invoice(self,reference,number,before_action):
+        return await self._print_with_retry(reference,number,before_action,kind='InventoryExpense')
+
+    async def _print_with_retry(self,reference,number,before_action,**kwargs):
         from playwright.async_api import TimeoutError as BrowserTimeout
         async with self._lock:
             for attempt in range(2):
                 try:
-                    return await self._print_once(reference,number,before_action)
+                    return await self._print_once(reference,number,before_action,**kwargs)
                 except (BrowserTimeout,BackendFailure) as error:
                     if attempt or (isinstance(error,BackendFailure) and
                             str(error) not in ('firstbit_ui_session_unavailable','firstbit_ui_command_not_ready')):
@@ -706,15 +712,18 @@ class FirstBitUI:
                 finally:
                     await self.aclose()
 
-    async def _print_once(self,reference,number,before_action):
+    async def _print_once(self,reference,number,before_action,*,kind='TaxInvoice'):
         if not callable(before_action):raise BackendFailure('firstbit_ui_missing_write_guard')
         await self.aclose()
         await before_action()
-        page=await self._open_document('TaxInvoice',reference,number)
-        await self._assert_reference('TaxInvoice',reference)
+        page=await self._open_document(kind,reference,number)
+        await self._assert_reference(kind,reference)
         await self._wait_commands()
         await page.locator('[id$="_PrintSubmenu"]:visible').click()
-        await page.get_by_text('Tax Invoice (EN, landscape)',exact=True).filter(visible=True).click()
+        if kind == 'InventoryExpense':
+            await page.locator('[id$="_PrintSubmenuOrdinary_InvoiceEN"]:visible').click()
+        else:
+            await page.get_by_text('Tax Invoice (EN, landscape)',exact=True).filter(visible=True).click()
         # These controls belong to 1C CommonForm.PrintDocuments, not the
         # browser's page-print dialog. Only its native PDF download is accepted.
         print_form=page.locator('[id^="form"][id$="_CurrentPrintForm"]:visible')
@@ -758,7 +767,8 @@ class FirstBitUI:
         async with page.expect_download(timeout=90000) as pending:
             await page.locator('[id="'+prefix+'SaveButton"]:visible').click()
         download=await pending.value
-        artifact=self.root/('tax-native-'+uuid.uuid4().hex+'.pdf')
+        prefix='invoice-native-' if kind=='InventoryExpense' else 'tax-native-'
+        artifact=self.root/(prefix+uuid.uuid4().hex+'.pdf')
         await download.save_as(artifact)
         artifact.chmod(0o600)
         if not 100<=artifact.stat().st_size<=20_000_000:

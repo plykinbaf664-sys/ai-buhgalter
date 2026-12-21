@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import re
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime,time
@@ -10,7 +11,7 @@ from uuid import UUID
 
 import httpx
 
-from app.domain import BackendFailure, InvoiceConflict, TaxInvoiceReference, TaxInvoicePdf, TaxPdfProvenance, WritesDisabled, AccountingReference, InvoicePreview
+from app.domain import BackendFailure, InvoiceConflict, PdfDocument, TaxInvoiceReference, TaxInvoicePdf, TaxPdfProvenance, WritesDisabled, AccountingReference, InvoicePreview
 from app.firstbit import FirstBitSessionCleanupUnavailable
 from app.firstbit_write import FirstBitWrite, execution_schema, _canonical
 from app.firstbit_write_schema import WriteSchema
@@ -272,6 +273,32 @@ class FirstBitProduction(FirstBitWrite):
         await before_action()  # Bind the downloaded artifact to the still-current document.
         expected_trns = (basis.preview.issuer.tax_number, basis.preview.recipient.tax_number) if uses_registration_trns else None
         self._verify_native_pdf(pdf, invoice, expected_trns=expected_trns)
+        self._archive_native_pdf(operation_id, pdf, {'invoice_ref':source.document_id,
+            'tax_invoice_ref':invoice.document_id,'tax_revision':invoice.revision})
+        return pdf
+
+    async def get_source_invoice_pdf(self,basis,source,operation_id):
+        stored=self.journal.get(operation_id)
+        if (stored is None or stored.prepared.basis!=basis or stored.invoice!=source or not source.posted
+                or stored.tax is None or stored.tax.phase!='not_required'
+                or not all(line.tax.treatment=='outside_scope' for line in basis.preview.lines)):
+            raise InvoiceConflict()
+        async def before_action():
+            fresh=await self._schema()
+            _,registration=await self._registration(basis.preview)
+            if registration.TRNVAT!=basis.preview.issuer.tax_number:raise InvoiceConflict()
+            if await self._remote(basis,operation_id,schema=fresh)!=source:raise InvoiceConflict()
+            if await find_tax_record(self,basis,source,fresh.vat_price_field) is not None:raise InvoiceConflict()
+        content=await self._native_action(self.ui.print_invoice,before_action,
+                                          UUID(source.document_id),source.number)
+        pdf=PdfDocument(content=content)
+        await before_action()
+        self._verify_source_pdf(pdf,source)
+        self._archive_native_pdf(operation_id,pdf,{'invoice_ref':source.document_id,
+            'invoice_revision':source.revision,'print_manager':'Document.InventoryExpense','template':'InvoiceEN'})
+        return pdf
+
+    def _archive_native_pdf(self,operation_id,pdf,provenance):
         archive=self.journal.path.parent/'native-pdf'
         if archive.is_symlink():raise BackendFailure('firstbit_pdf_private_path')
         archive.mkdir(mode=0o700,exist_ok=True)
@@ -282,11 +309,24 @@ class FirstBitProduction(FirstBitWrite):
         temporary.write_bytes(pdf.content);temporary.chmod(0o600);temporary.replace(artifact)
         manifest=archive/(operation_id+'.json')
         if manifest.is_symlink():raise BackendFailure('firstbit_pdf_private_path')
-        manifest.write_text(json.dumps({'operation_id':operation_id,'invoice_ref':source.document_id,
-            'tax_invoice_ref':invoice.document_id,'tax_revision':invoice.revision,
+        manifest.write_text(json.dumps({'operation_id':operation_id,**provenance,
             'sha256':hashlib.sha256(pdf.content).hexdigest(),'path':str(artifact)}))
         manifest.chmod(0o600)
-        return pdf
+
+    @staticmethod
+    def _verify_source_pdf(pdf,invoice):
+        import pymupdf
+        try:
+            with pymupdf.open(stream=pdf.content,filetype='pdf') as document:
+                if not 1<=len(document)<=20 or document.is_encrypted:raise ValueError()
+                if any(page.rect.height<=page.rect.width for page in document):raise ValueError()
+                text=' '.join(' '.join(page.get_text().split()) for page in document).casefold()
+                title_lines=[' '.join(line.split()).casefold() for line in document[0].get_text().splitlines()]
+                if (not invoice.number or not re.search(r'(?<!\w)'+re.escape(invoice.number.casefold())+r'(?!\w)',text)
+                        or 'commercial invoice' not in title_lines or 'tax invoice' in text or 'out of scope' not in text):
+                    raise ValueError()
+        except Exception:
+            raise BackendFailure('firstbit_native_pdf_provenance_mismatch') from None
 
     @staticmethod
     def _verify_native_pdf(pdf, invoice, *, expected_trns: tuple[str | None, str | None] | None = None):
